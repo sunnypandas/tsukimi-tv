@@ -1,0 +1,116 @@
+package com.panpan.tsukimi
+
+import com.panpan.tsukimi.core.AppJson
+import com.panpan.tsukimi.data.rule.JsonPathLite
+import com.panpan.tsukimi.data.rule.KazumiRule
+import com.panpan.tsukimi.data.rule.RuleEngine
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RuleEngineTest {
+    private val engine = RuleEngine(OkHttpClient())
+
+    // 与 KazumiRules 中 AGE 规则同构的页面结构
+    private val ageRule = AppJson.decodeFromString(
+        KazumiRule.serializer(),
+        """
+        {"api":"5","type":"anime","name":"AGE","version":"1.6","muliSources":true,"adBlocker":true,
+         "useWebview":true,"useNativePlayer":true,"userAgent":"","baseURL":"https://www.agedm.io/",
+         "searchURL":"https://www.agedm.io/search?query=@keyword",
+         "searchList":"//div[2]/div/section/div/div/div/div",
+         "searchName":"//div/div[2]/h5/a","searchResult":"//div/div[2]/h5/a",
+         "chapterRoads":"//div[2]/div/section/div/div[2]/div[2]/div[2]/div",
+         "chapterResult":"//ul/li/a"}
+        """.trimIndent(),
+    )
+
+    private val searchHtml = """
+        <html><body>
+          <div id="top">nav</div>
+          <div><div><section><div><div><div>
+            <div class="card"><div><div>img</div><div><h5><a href="/detail/2024001">葬送的芙莉莲</a></h5></div></div></div>
+            <div class="card"><div><div>img</div><div><h5><a href="https://www.agedm.io/detail/2026010/">葬送的芙莉莲 第二季</a></h5></div></div></div>
+          </div></div></div></section></div></div>
+        </body></html>
+    """.trimIndent()
+
+    @Test
+    fun xpathSearchUsesRelativeSelectors() {
+        val items = engine.parseXpathSearch(ageRule, searchHtml)
+        assertEquals(2, items.size)
+        assertEquals("葬送的芙莉莲", items[0].name)
+        assertEquals("/detail/2024001", items[0].src)
+        assertEquals("葬送的芙莉莲 第二季", items[1].name)
+    }
+
+    @Test
+    fun xpathChaptersParseRoads() {
+        val html = """
+            <html><body><div>x</div><div><div><section><div>
+              <div>info</div>
+              <div><div>a</div><div><div>tabs</div><div>
+                <div><ul><li><a href="/play/1/1/1">第01集</a></li><li><a href="/play/1/1/2"> 第02集 </a></li></ul></div>
+                <div><ul><li><a href="/play/1/2/1">01</a></li></ul></div>
+              </div></div></div>
+            </div></section></div></div></body></html>
+        """.trimIndent()
+        val roads = engine.parseXpathChapters(ageRule, html)
+        assertEquals(2, roads.size)
+        assertEquals(2, roads[0].episodes.size)
+        assertEquals("第02集", roads[0].episodes[1].name)
+        assertEquals("https://www.agedm.io/play/1/1/2", roads[0].episodes[1].url)
+    }
+
+    @Test
+    fun apiDelimitedChapters() {
+        val rule = AppJson.decodeFromString(
+            KazumiRule.serializer(),
+            """
+            {"api":"9","name":"G","baseURL":"https://ani.example.com","searchMode":"api","chapterMode":"api",
+             "searchApiConfig":{"request":{"method":"GET","url":"https://m.example.com/api.php/Vod/get_list","query":{"vod_name":"@keyword"}},
+               "listPath":"${'$'}.info.rows[*]","namePath":"${'$'}.vod_name","sourcePath":"${'$'}.vod_id"},
+             "chapterApiConfig":{"request":{"method":"GET","url":"https://m.example.com/api.php/Vod/get_detail","query":{"vod_id":"@source"}},
+               "format":"delimited","roadNamesPath":"${'$'}.info.vod_play_from","roadEpisodesPath":"${'$'}.info.vod_play_url",
+               "roadSeparator":"${'$'}${'$'}${'$'}","episodeSeparator":"#","fieldSeparator":"${'$'}",
+               "episodePage":{"url":"https://pl.example.com/atom.php","query":{"key":"0","url":"@episodeUrl"}}}}
+            """.trimIndent(),
+        )
+        val search = engine.parseApiSearch(rule, """{"info":{"rows":[{"vod_name":"孤独摇滚","vod_id":42}]}}""")
+        assertEquals("42", search.single().src)
+
+        val detail = """{"info":{"vod_play_from":"A${'$'}${'$'}${'$'}B","vod_play_url":"第1集${'$'}u1#第2集${'$'}u2${'$'}${'$'}${'$'}第1集${'$'}v1"}}"""
+        val roads = engine.parseApiChapters(rule, detail, "42")
+        assertEquals(listOf("A", "B"), roads.map { it.name })
+        assertEquals(2, roads[0].episodes.size)
+        assertTrue(roads[0].episodes[1].url.startsWith("https://pl.example.com/atom.php?"))
+        assertTrue(roads[0].episodes[1].url.contains("url=u2"))
+
+        val req = engine.buildApiRequest(rule, rule.searchApiConfig!!.request, mapOf("keyword" to "孤独 摇滚"))
+        assertEquals("孤独 摇滚", req.url.queryParameter("vod_name"))
+    }
+
+    @Test
+    fun jsonPathLite() {
+        val doc = AppJson.parseToJsonElement("""{"data":{"roads":[{"name":"r1","eps":[{"n":"1"},{"n":"2"}]}],"x y":3}}""")
+        assertEquals(2, JsonPathLite.read(doc, "${'$'}.data.roads[*].eps[*]").size)
+        assertEquals(JsonPrimitive("r1"), JsonPathLite.readFirst(doc, "${'$'}.data.roads[0].name"))
+        assertEquals("3", JsonPathLite.readString(doc, "${'$'}.data['x y']"))
+    }
+
+    @Test
+    fun normalizeUrl() {
+        assertEquals("https://a.com/play/1", RuleEngine.normalizeUrl("https://a.com/", "/play/1/"))
+        assertEquals("https://a.com/play/1", RuleEngine.normalizeUrl("https://a.com", "http://a.com/play/1"))
+        assertEquals("https://cdn.b.com/x", RuleEngine.normalizeUrl("https://a.com", "//cdn.b.com/x"))
+        assertEquals("http://b.com/x", RuleEngine.normalizeUrl("https://a.com", "http://b.com/x"))
+    }
+
+    @Test
+    fun xpathSearchRequestEncodesKeyword() {
+        val req = engine.buildXpathSearchRequest(ageRule, "孤独摇滚 第二季")
+        assertEquals("孤独摇滚 第二季", req.url.queryParameter("query"))
+    }
+}

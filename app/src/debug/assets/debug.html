@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>月见 调试</title>
+<style>
+body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif;display:flex;gap:12px;padding:12px}
+#s{max-width:72vw;border:1px solid #333;display:block}
+.pad{display:grid;grid-template-columns:repeat(3,56px);gap:6px;margin:8px 0}
+button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;padding:8px;cursor:pointer}
+button:hover{background:#3a3a3a}
+pre{white-space:pre-wrap;font-size:11px;max-height:50vh;overflow:auto;background:#000;padding:6px}
+input{background:#222;color:#eee;border:1px solid #444;padding:6px;width:220px}
+</style></head><body>
+<div><img id="s" alt="screen"></div>
+<div>
+  <div class="pad">
+    <span></span><button data-k="DPAD_UP">↑</button><span></span>
+    <button data-k="DPAD_LEFT">←</button><button data-k="DPAD_CENTER">OK</button><button data-k="DPAD_RIGHT">→</button>
+    <span></span><button data-k="DPAD_DOWN">↓</button><span></span>
+  </div>
+  <button data-k="BACK">返回</button> <button data-k="MENU">菜单</button> <button data-k="MEDIA_PLAY_PAUSE">播放/暂停</button>
+  <p><input id="keys" placeholder="DPAD_DOWN*2,DPAD_CENTER"> <button id="send">发送</button></p>
+  <p><button id="refresh">刷新截图</button> <label><input type="checkbox" id="auto"> 自动刷新</label></p>
+  <p><input id="grep" placeholder="日志过滤（正则）"> <button id="log">读取日志</button></p>
+  <pre id="out"></pre>
+</div>
+<script>
+const k = new URLSearchParams(location.search).get('k');
+const img = document.getElementById('s');
+function shot(){ img.src = '/debug/screen.jpg?k=' + k + '&t=' + Date.now(); }
+function act(keys){ img.src = '/debug/do?k=' + k + '&keys=' + encodeURIComponent(keys) + '&wait=500&t=' + Date.now(); }
+document.querySelectorAll('[data-k]').forEach(b => b.onclick = () => act(b.dataset.k));
+document.getElementById('send').onclick = () => act(document.getElementById('keys').value);
+document.getElementById('refresh').onclick = shot;
+document.getElementById('log').onclick = async () => {
+  const g = document.getElementById('grep').value;
+  const r = await fetch('/debug/logcat?k=' + k + '&n=400' + (g ? '&grep=' + encodeURIComponent(g) : ''));
+  document.getElementById('out').textContent = await r.text();
+};
+setInterval(() => { if (document.getElementById('auto').checked) shot(); }, 1500);
+img.onclick = e => {
+  const r = img.getBoundingClientRect();
+  const fx = ((e.clientX - r.left) / r.width).toFixed(3), fy = ((e.clientY - r.top) / r.height).toFixed(3);
+  img.src = '/debug/do?k=' + k + '&tap=' + fx + ',' + fy + '&wait=500&t=' + Date.now();
+};
+shot();
+</script></body></html>

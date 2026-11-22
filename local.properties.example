@@ -1,0 +1,5 @@
+# 复制为 local.properties（Android Studio 会自动补上 sdk.dir）
+# 弹弹play 开放平台凭证：https://doc.dandanplay.com/open/ 申请。
+# 不填也能编译运行，之后可以在「设置 → 手机控制台」里填写。
+dandanplay.appId=
+dandanplay.appSecret=

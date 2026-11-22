@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 月牙 + 小星：月见 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/moon"
+        android:pathData="M60,30 A24,24 0 1,0 78,70 A19,19 0 1,1 60,30 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M74,34 L76,39 L81,41 L76,43 L74,48 L72,43 L67,41 L72,39 Z" />
+</vector>

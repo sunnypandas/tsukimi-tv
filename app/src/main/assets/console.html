@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>月见 · 手机控制台</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1118; --card:#181d29; --line:#2a3142; --fg:#e8ebf2; --dim:#9aa3b5; --acc:#f3d27a; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 -apple-system, "PingFang SC", "Noto Sans SC", sans-serif; background: var(--bg); color: var(--fg); }
+  header { padding: 20px 16px 8px; }
+  header h1 { margin: 0; font-size: 22px; } header p { margin: 4px 0 0; color: var(--dim); font-size: 14px; }
+  section { margin: 12px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  h2 { margin: 0 0 8px; font-size: 17px; }
+  p.hint { margin: 0 0 10px; color: var(--dim); font-size: 14px; }
+  a { color: var(--acc); }
+  input, textarea { width: 100%; padding: 12px; margin: 4px 0 10px; border-radius: 10px; border: 1px solid var(--line); background: #0b0e14; color: var(--fg); font-size: 16px; }
+  textarea { min-height: 120px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; background: var(--acc); color: #1a1a1a; font-size: 16px; font-weight: 600; }
+  #status { font-size: 14px; color: var(--dim); }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #000c; padding: 10px 18px; border-radius: 20px; display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🌙 月见 · 手机控制台</h1>
+  <p id="status">正在读取电视状态…</p>
+</header>
+
+<section>
+  <h2>搜索番剧</h2>
+  <p class="hint">在手机上打字，电视会自动打开搜索结果。</p>
+  <input id="kw" placeholder="番剧名称" enterkeyhint="send">
+  <button onclick="post('/api/search', {keyword: v('kw')})">在电视上搜索</button>
+</section>
+
+<section>
+  <h2>登录 Bangumi</h2>
+  <p class="hint">1. 打开 <a href="https://next.bgm.tv/demo/access-token" target="_blank">next.bgm.tv/demo/access-token</a> 登录并创建令牌（有效期选最长）。<br>2. 把令牌粘贴到下面。</p>
+  <input id="token" placeholder="个人访问令牌" autocomplete="off">
+  <button onclick="post('/api/bangumi-token', {token: v('token')})">保存到电视</button>
+</section>
+
+<section>
+  <h2>弹弹play 凭证</h2>
+  <p class="hint">在 <a href="https://doc.dandanplay.com/open/" target="_blank">弹弹play 开放平台</a> 申请 AppId 与 AppSecret 后填写，用于加载弹幕。</p>
+  <input id="appId" placeholder="AppId" autocomplete="off">
+  <input id="appSecret" placeholder="AppSecret" autocomplete="off">
+  <button onclick="post('/api/dandan', {appId: v('appId'), appSecret: v('appSecret')})">保存到电视</button>
+</section>
+
+<section>
+  <h2>规则仓库</h2>
+  <p class="hint">留空使用官方 KazumiRules（自动走国内镜像）。自定义仓库填写 index.json 所在目录。</p>
+  <input id="repo" placeholder="https://…/KazumiRules/main/">
+  <button onclick="post('/api/rule-repo', {url: v('repo')})">保存并同步</button>
+</section>
+
+<section>
+  <h2>导入单条规则</h2>
+  <p class="hint">粘贴 Kazumi 规则 JSON。</p>
+  <textarea id="rule" placeholder='{"api":"5","name":"…"}'></textarea>
+  <button onclick="post('/api/rule-json', {json: v('rule')})">导入到电视</button>
+</section>
+
+<div id="toast"></div>
+<script>
+  const k = new URLSearchParams(location.search).get('k') || '';
+  const v = id => document.getElementById(id).value.trim();
+  function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 2200); }
+  async function post(path, body) {
+    try {
+      const r = await fetch(path + '?k=' + encodeURIComponent(k), { method: 'POST', headers: {'Content-Type': 'application/json; charset=utf-8'}, body: JSON.stringify(body) });
+      const j = await r.json(); toast(j.msg || (j.ok ? '已发送' : '失败')); setTimeout(loadStatus, 1500);
+    } catch (e) { toast('发送失败：' + e); }
+  }
+  async function loadStatus() {
+    try {
+      const r = await fetch('/api/status?k=' + encodeURIComponent(k)); const s = await r.json();
+      document.getElementById('status').textContent = Object.entries(s).map(([a, b]) => a + '：' + b).join(' · ');
+    } catch (e) { document.getElementById('status').textContent = '无法连接电视'; }
+  }
+  document.getElementById('kw').addEventListener('keydown', e => { if (e.key === 'Enter') post('/api/search', {keyword: v('kw')}); });
+  loadStatus();
+</script>
+</body>
+</html>
