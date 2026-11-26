@@ -47,6 +47,8 @@ import com.panpan.tsukimi.ui.components.CenterMessage
 import com.panpan.tsukimi.ui.components.FocusRegistry
 import com.panpan.tsukimi.ui.components.LocalFocusRegistry
 import com.panpan.tsukimi.ui.components.PillButton
+import com.panpan.tsukimi.ui.components.PosterItem
+import com.panpan.tsukimi.ui.components.PosterRow
 import com.panpan.tsukimi.ui.components.ProgressLine
 import com.panpan.tsukimi.ui.components.RestoreFocus
 import com.panpan.tsukimi.ui.components.TvCard
@@ -72,9 +74,13 @@ fun DetailScreen(subjectId: Int) {
     val watched by model.watched.collectAsStateWithLifecycle()
     val finderFlow by model.finder.collectAsStateWithLifecycle()
     val finder by (finderFlow ?: EMPTY_FINDER).collectAsStateWithLifecycle()
+    val related by model.related.collectAsStateWithLifecycle()
     val history by graph.local.history.state.collectAsStateWithLifecycle()
     val record = history.firstOrNull { it.subjectId == subjectId }
     val registry = remember { FocusRegistry() }
+    val playFocus = remember { FocusRequester() }
+    val captchaFocus = remember { FocusRequester() }
+    com.panpan.tsukimi.ui.components.RefocusAfterCaptcha(captchaFocus, playFocus)
 
     val s = subject
     if (s == null) {
@@ -141,7 +147,7 @@ fun DetailScreen(subjectId: Int) {
                                 playLabel, primary = true, leading = "▶",
                                 enabled = episodes.isNotEmpty(),
                                 onClick = { nav.push(Route.Player(subjectId, suggested)) },
-                                modifier = Modifier.focusMemory("detail/play"),
+                                modifier = Modifier.focusMemory("detail/play").focusRequester(playFocus),
                             )
                             PillButton(
                                 collection?.let { "♥ ${it.label}" } ?: "♡ 收藏",
@@ -150,6 +156,13 @@ fun DetailScreen(subjectId: Int) {
                             )
                         }
                         SourceStatus(finder)
+                        if (finder.needsCaptcha.isNotEmpty()) {
+                            PillButton(
+                                "🔒 ${finder.needsCaptcha.joinToString("、")} 需要验证码 · 去验证",
+                                onClick = { graph.rules.find(finder.needsCaptcha.first())?.let { graph.captcha.begin(it) } },
+                                modifier = Modifier.focusMemory("detail/captcha").focusRequester(captchaFocus),
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(24.dp))
@@ -178,6 +191,19 @@ fun DetailScreen(subjectId: Int) {
                                 .then(if (i == suggested) Modifier.focusRequester(suggestedRequester) else Modifier),
                         )
                     }
+                }
+                if (related.isNotEmpty()) {
+                    Spacer(Modifier.height(20.dp))
+                    PosterRow(
+                        title = "关联作品",
+                        items = related.map { r ->
+                            PosterItem(key = "rel-${r.id}", title = r.displayName, image = r.images?.poster?.takeIf { it.isNotBlank() }, subtitle = r.relation)
+                        },
+                        onClick = { item -> item.key.removePrefix("rel-").toIntOrNull()?.let { nav.push(Route.Detail(it)) } },
+                        focusKeyPrefix = "detail/related",
+                    )
+                    // 海报下面的标题在聚焦放大后也能完整显示
+                    Spacer(Modifier.height(48.dp))
                 }
             }
         }

@@ -38,7 +38,7 @@ data class KazumiRule(
     val usesApiSearch get() = searchMode == MODE_API
     val usesApiChapter get() = chapterMode == MODE_API
 
-    /** 需要验证码的站点在电视上无法自动通过，默认不参与自动搜索。 */
+    /** 站点有反爬验证：类型 2/3 后台自动通过，类型 1（图片验证码）需要用户输入一次。 */
     val needsCaptcha get() = antiCrawlerConfig?.enabled == true
 
     companion object {
@@ -93,12 +93,34 @@ data class ApiChapterConfig(
 @Serializable
 data class AntiCrawlerConfig(
     val enabled: Boolean = false,
-    val captchaType: Int? = null,
+    /** 1 图片验证码（需要用户输入）· 2 自动点击验证按钮 · 3 执行规则提供的脚本 */
+    val captchaType: Int = TYPE_IMAGE,
+    /** 1 XPath · 2 文本 · 3 正则；兼容数字与文字两种写法。 */
     val captchaDetectType: String? = null,
     val captchaDetectValue: String = "",
     val captchaImage: String = "",
+    val captchaInput: String = "",
     val captchaButton: String = "",
-)
+    val captchaScript: String = "",
+) {
+    val detectKind: Int
+        get() = when (captchaDetectType?.trim()?.lowercase()) {
+            "2", "text" -> DETECT_TEXT
+            "3", "regex" -> DETECT_REGEX
+            else -> DETECT_XPATH
+        }
+
+    val needsUser: Boolean get() = captchaType != TYPE_BUTTON && captchaType != TYPE_SCRIPT
+
+    companion object {
+        const val TYPE_IMAGE = 1
+        const val TYPE_BUTTON = 2
+        const val TYPE_SCRIPT = 3
+        const val DETECT_XPATH = 1
+        const val DETECT_TEXT = 2
+        const val DETECT_REGEX = 3
+    }
+}
 
 /** 仓库 index.json 中的一项。 */
 @Serializable
@@ -119,7 +141,8 @@ data class RuleRoad(val name: String, val episodes: List<RuleEpisode>)
 
 sealed class RuleException(message: String, cause: Throwable? = null) : Exception(message, cause) {
     class NoResult(rule: String) : RuleException("$rule：没有搜索结果")
-    class Captcha(rule: String) : RuleException("$rule：需要验证码")
+    /** [url] 是出现验证页的地址，验证时用 WebView 打开它。 */
+    class Captcha(rule: String, val url: String = "") : RuleException("$rule：需要验证码")
     class Format(rule: String, detail: String) : RuleException("$rule：规则格式错误（$detail）")
     class Network(rule: String, cause: Throwable) : RuleException("$rule：网络错误（${cause.message}）", cause)
 }

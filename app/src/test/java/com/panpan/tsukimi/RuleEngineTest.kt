@@ -113,4 +113,47 @@ class RuleEngineTest {
         val req = engine.buildXpathSearchRequest(ageRule, "孤独摇滚 第二季")
         assertEquals("孤独摇滚 第二季", req.url.queryParameter("query"))
     }
+
+    // KazumiRules 里 mutefun 的反爬配置（图片验证码，数字写法的 detectType）
+    private val mutefunRule = AppJson.decodeFromString(
+        KazumiRule.serializer(),
+        """
+        {"api":"9","name":"mutefun","version":"1.6","baseURL":"https://www.mutedm.com",
+         "searchURL":"https://www.mutedm.com/search?q=@keyword",
+         "searchList":"//section[contains(@class,'search-results-section')]//a[contains(@class,'video-card')]",
+         "searchName":"//span[contains(@class,'video-card-title')]","searchResult":".",
+         "antiCrawlerConfig":{"enabled":true,"captchaType":1,
+           "captchaImage":"//form[contains(@action,'/captcha/verify')]//img",
+           "captchaInput":"//input[@id='gate-answer']",
+           "captchaButton":"//form[contains(@action,'/captcha/verify')]//button[@type='submit']",
+           "captchaDetectType":1,"captchaDetectValue":"//form[contains(@action,'/captcha/verify')]","captchaScript":""}}
+        """.trimIndent(),
+    )
+
+    @Test
+    fun antiCrawlerConfigParses() {
+        val cfg = mutefunRule.antiCrawlerConfig!!
+        assertTrue(mutefunRule.needsCaptcha)
+        assertTrue(cfg.needsUser)
+        assertEquals(com.panpan.tsukimi.data.rule.AntiCrawlerConfig.DETECT_XPATH, cfg.detectKind)
+        assertEquals("//input[@id='gate-answer']", cfg.captchaInput)
+    }
+
+    @Test
+    fun captchaPageIsDetected() {
+        val html = """
+            <html><body><form action="/captcha/verify" method="post">
+              <img src="/captcha/image?t=1"><input id="gate-answer" name="answer"><button type="submit">验证</button>
+            </form></body></html>
+        """.trimIndent()
+        val e = runCatching { engine.parseXpathSearch(mutefunRule, html) }.exceptionOrNull()
+        assertTrue("应识别为验证页：$e", e is com.panpan.tsukimi.data.rule.RuleException.Captcha)
+        // 正常结果页不误判
+        val ok = """
+            <html><body><section class="search-results-section">
+              <a class="video-card" href="/v/1"><span class="video-card-title">葬送的芙莉莲</span></a>
+            </section></body></html>
+        """.trimIndent()
+        assertEquals(1, engine.parseXpathSearch(mutefunRule, ok).size)
+    }
 }

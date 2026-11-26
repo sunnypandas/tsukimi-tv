@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -20,11 +21,16 @@ import com.panpan.tsukimi.data.rule.KazumiRule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -38,6 +44,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okio.ByteString.Companion.decodeBase64
 import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicInteger
 import java.net.URI
 import java.net.URLDecoder
 
@@ -52,16 +59,29 @@ data class ResolvedStream(
 
 class SniffException(message: String) : Exception(message)
 
+/** 后台体检的嗅探被前台解析抢占。 */
+class SniffPreemptedException : Exception("让给前台解析")
+
 /**
  * 用无界面 WebView 打开播放页，从网络请求与页面脚本中嗅探 m3u8/mp4 地址。
  *
  * 加速手段：屏蔽图片/字体/样式表；最多 2 个 WebView 并行（对冲解析）；WebView 复用。
+ * 因为样式表被拦，页面上本该隐藏的登录弹窗会"露出来"，所以登录识别不看密码框。
+ *
+ * 后台体检（[background] = true）给前台让路：前台解析开始时取消正在进行的后台嗅探。
  */
 class VideoSniffer(private val context: Context, private val http: OkHttpClient) {
     private val checker = StreamChecker(http)
-    private val checkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pool = ArrayDeque<SnifferWebView>()
     private val permits = Semaphore(MAX_PARALLEL)
+    private val foreground = AtomicInteger(0)
+    @Volatile
+    private var lastForegroundAt = 0L
+    private val backgroundJobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+
+    /** 前台（用户播放）已经空闲了多久；正在解析时为 0。后台体检据此决定什么时候跑。 */
+    fun foregroundIdleMs(): Long =
+        if (foreground.get() > 0) 0 else System.currentTimeMillis() - lastForegroundAt
     private val docStartSupported by lazy { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }
 
     /** 提前创建一个 WebView，首次解析不用等 WebView 内核初始化。 */
@@ -69,7 +89,40 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
         if (pool.isEmpty()) pool.addLast(create())
     }
 
-    suspend fun resolve(pageUrl: String, rule: KazumiRule, timeoutMs: Long = 15_000): ResolvedStream {
+    /**
+     * 解析播放页得到视频地址。[background] 为 true 时是后台体检：等前台空闲再开始，
+     * 前台解析一来就被取消（抛出 [SniffPreemptedException]），稍后重试。
+     */
+    suspend fun resolve(pageUrl: String, rule: KazumiRule, timeoutMs: Long = 15_000, background: Boolean = false): ResolvedStream {
+        if (background) return resolveInBackground(pageUrl, rule, timeoutMs)
+        foreground.incrementAndGet()
+        lastForegroundAt = System.currentTimeMillis()
+        backgroundJobs.forEach { it.cancel() }
+        try {
+            return resolveNow(pageUrl, rule, timeoutMs)
+        } finally {
+            foreground.decrementAndGet()
+            lastForegroundAt = System.currentTimeMillis()
+        }
+    }
+
+    private suspend fun resolveInBackground(pageUrl: String, rule: KazumiRule, timeoutMs: Long): ResolvedStream {
+        while (foreground.get() > 0) delay(1_000)
+        return coroutineScope {
+            val job = async { resolveNow(pageUrl, rule, timeoutMs) }
+            backgroundJobs += job
+            try {
+                job.await()
+            } catch (e: CancellationException) {
+                // 被前台抢占（本协程仍在运行）：报给调用方稍后重试；否则是调用方自己取消了
+                if (isActive) throw SniffPreemptedException() else throw e
+            } finally {
+                backgroundJobs -= job
+            }
+        }
+    }
+
+    private suspend fun resolveNow(pageUrl: String, rule: KazumiRule, timeoutMs: Long): ResolvedStream {
         // 播放页地址本身就是直链，或在参数里夹带直链（部分 API 规则如此）
         MediaUrls.directOrEmbedded(pageUrl)?.let { media ->
             val stream = ResolvedStream(media, headersFor(rule, pageUrl), MediaUrls.isHls(media))
@@ -115,11 +168,35 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
             val started = System.currentTimeMillis()
             val result = CompletableDeferred<ResolvedStream>()
             val view = withContext(Dispatchers.Main) { obtain() }
+            var currentSession: SnifferWebView.Session? = null
             try {
-                withContext(Dispatchers.Main) { view.start(pageUrl, rule, result, started) }
-                withTimeout(timeoutMs) { result.await() }
+                val s = withContext(Dispatchers.Main) { view.start(pageUrl, rule, result, started) }
+                currentSession = s
+                coroutineScope {
+                    // 页面提示要登录：再等一小会儿，还没拿到视频就放弃，不用干等到超时
+                    val watcher = launch {
+                        while (!result.isCompleted) {
+                            delay(500)
+                            val hint = s.loginHint ?: continue
+                            if (System.currentTimeMillis() - hint.second < LOGIN_GRACE_MS) continue
+                            val error = hint.first == "error"
+                            Log.d(TAG, "[${rule.name}] ${if (error) "播放页报错" else "页面要求登录"}（${hint.first}），跳过")
+                            result.completeExceptionally(SniffException(if (error) "播放页报错（站点暂时不可用）" else "需要登录才能播放"))
+                        }
+                    }
+                    try {
+                        withTimeout(timeoutMs) { result.await() }
+                    } finally {
+                        watcher.cancel()
+                    }
+                }
             } catch (e: TimeoutCancellationException) {
-                val rejected = view.lastRejected
+                // 到点时还有地址在校验：先交给播放器（真不能播，播放器报错后会自动换源），不要白白判超时
+                currentSession?.checking?.firstOrNull()?.let { p ->
+                    Log.d(TAG, "[${rule.name}] 校验未完成，直接使用: ${p.url}")
+                    return@withPermit p.copy(elapsedMs = System.currentTimeMillis() - started)
+                }
+                val rejected = currentSession?.lastRejected
                 throw SniffException(if (rejected != null) "找到的地址不可用：$rejected" else "解析超时（${timeoutMs / 1000}s）")
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) { recycle(view) }
@@ -173,6 +250,12 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
             cacheMode = WebSettings.LOAD_DEFAULT
         }
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        // 给无界面 WebView 赋予标准 1280×720 视口尺寸，确保播放器 iframe 与可见性判断准确
+        wv.measure(
+            View.MeasureSpec.makeMeasureSpec(1280, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+        )
+        wv.layout(0, 0, 1280, 720)
         val sv = SnifferWebView(wv)
         wv.addJavascriptInterface(sv.bridge, "TsukimiBridge")
         if (docStartSupported) {
@@ -193,19 +276,28 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
 
     private inner class SnifferWebView(val webView: WebView) {
         val bridge = Bridge()
+        @Volatile
         private var session: Session? = null
 
-        /** 本次嗅探中被校验否决的最后一个原因（超时时用来给出更准确的提示）。 */
-        @Volatile
-        var lastRejected: String? = null
-
-        private inner class Session(
+        inner class Session(
             val pageUrl: String,
             val rule: KazumiRule,
             val result: CompletableDeferred<ResolvedStream>,
             val started: Long,
         ) {
+            private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             private val seen = java.util.Collections.synchronizedSet(HashSet<String>())
+
+            /** 本次嗅探中被校验否决的最后一个原因（超时时用来给出更准确的提示）。 */
+            @Volatile
+            var lastRejected: String? = null
+
+            /** 页面（或其中的播放器 iframe）提示需要登录：原因 + 时间。 */
+            @Volatile
+            var loginHint: Pair<String, Long>? = null
+
+            /** 已找到、还在校验的地址（超时时取最早的一个兜底）。 */
+            val checking = java.util.concurrent.CopyOnWriteArrayList<ResolvedStream>()
 
             fun report(rawUrl: String, referer: String?, source: String) {
                 if (result.isCompleted) return
@@ -219,20 +311,32 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                     isHls = MediaUrls.isHls(media) || source.contains("m3u8"),
                 )
                 // 先探一口再交出去：网页/错误地址直接丢弃，页面会继续加载，等下一个候选
-                checkScope.launch {
+                checking += stream
+                sessionScope.launch {
                     val v = checker.check(stream)
                     if (result.isCompleted) return@launch
                     val ok = when (v) {
                         is StreamChecker.Verdict.Ok -> v.stream.also { logChecked(rule, v) }
-                        StreamChecker.Verdict.Unknown -> stream
+                        StreamChecker.Verdict.Unknown -> stream.also { Log.d(TAG, "[${rule.name}] 校验无结论，直接使用: $media") }
                         is StreamChecker.Verdict.Bad -> {
                             Log.d(TAG, "[${rule.name}] 丢弃（${v.reason}）: $media")
                             lastRejected = v.reason
+                            checking.removeAll { it.url == media }
                             return@launch
                         }
                     }
                     result.complete(ok.copy(elapsedMs = System.currentTimeMillis() - started))
                 }
+            }
+
+            fun onLogin(kind: String?, frameUrl: String?) {
+                if (result.isCompleted || loginHint != null) return
+                Log.d(TAG, "登录提示(${kind}) 来自 ${frameUrl?.take(120)}")
+                loginHint = (kind ?: "?") to System.currentTimeMillis()
+            }
+
+            fun cancel() {
+                sessionScope.cancel()
             }
         }
 
@@ -242,12 +346,19 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                 val u = url ?: return
                 session?.report(u, frameUrl, "js-${kind ?: "?"}")
             }
+
+            @JavascriptInterface
+            fun onLogin(kind: String?, frameUrl: String?) {
+                val f = frameUrl.orEmpty()
+                if (MediaUrls.isAd(f) || MediaUrls.isNonPlayerWidget(f)) return
+                session?.onLogin(kind, frameUrl)
+            }
         }
 
-        fun start(pageUrl: String, rule: KazumiRule, result: CompletableDeferred<ResolvedStream>, started: Long) {
+        fun start(pageUrl: String, rule: KazumiRule, result: CompletableDeferred<ResolvedStream>, started: Long): Session {
+            session?.cancel()
             val s = Session(pageUrl, rule, result, started)
             session = s
-            lastRejected = null
             webView.settings.userAgentString = rule.userAgent.ifBlank { Http.BROWSER_UA }
             webView.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -279,9 +390,11 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                 if (rule.referer.isNotBlank()) put("Referer", rule.referer)
             }
             webView.loadUrl(pageUrl, headers)
+            return s
         }
 
         fun stop() {
+            session?.cancel()
             session = null
             runCatching {
                 webView.stopLoading()
@@ -294,6 +407,8 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
         private const val TAG = "VideoSniffer"
         private const val MAX_PARALLEL = 2
         private const val FAST_HEADSTART_MS = 900L
+        /** 看到登录提示后再等多久（有的站点先弹登录框、随后仍会加载试看片段）。 */
+        private const val LOGIN_GRACE_MS = 4_000L
 
         private fun EMPTY() = WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
@@ -361,6 +476,29 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                 } catch(e){}
               }
               if (document.documentElement) start(); else document.addEventListener('DOMContentLoaded', start);
+              // 登录墙 / 错误页：只看顶层页面，并且页面上还没有播放器（video / iframe）。
+              // 评论区等 iframe 里的"登录后评论"不算；不看密码框——样式表被拦截时，本该隐藏的登录弹窗也会显示出来。
+              function loginHint(){
+                try {
+                  var isTop = false;
+                  try { isTop = (window === window.top); } catch(e){}
+                  if (!isTop) return '';
+                  var path = location.pathname + location.search + location.hash;
+                  if (/(^|[\/#?=_-])(login|signin|sign-in|passport)([\/#?._-]|$)/i.test(path)) return 'url';
+                  if (document.querySelector('video, iframe[src]')) return '';
+                  var t = (document.body && document.body.innerText || '').slice(0, 20000);
+                  if (/请先登[录入]|登[录入]后?(才能|即可|方可)?(观看|播放|继续观看)|登[录入]可见|会员(专享|才能观看|可看)|(sign|log) ?in to (watch|continue)/i.test(t)) return 'text';
+                  if (/页面(暂时)?不可用|页面不存在|视频不存在|资源不存在|视频已下架|404 not found|page not found/i.test(t)) return 'error';
+                } catch(e){}
+                return '';
+              }
+              var loginChecks = 0;
+              function pollLogin(){
+                var h = loginHint();
+                if (h) { try { B.onLogin(h, location.href) } catch(e){} return; }
+                if (++loginChecks < 8) setTimeout(pollLogin, 2000);
+              }
+              setTimeout(pollLogin, 2500);
             })();
         """.trimIndent()
     }
@@ -375,6 +513,9 @@ object MediaUrls {
         "googleads", "googlesyndication", "doubleclick", "adtrafficquality", "google-analytics",
         "googletagmanager", "cnzz.com", "hm.baidu.com", "umeng", "prestrain.html",
     )
+    private val widgetHosts = listOf(
+        "disqus.com", "changyan.sohu.com", "gitalk", "valine", "twikoo", "livere.com", "utteranc.es", "giscus.app",
+    )
 
     fun isHls(url: String) = url.contains(".m3u8", ignoreCase = true) || url.contains("m3u8", ignoreCase = true)
 
@@ -385,6 +526,8 @@ object MediaUrls {
     }
 
     fun isAd(url: String): Boolean = adHosts.any { url.contains(it, ignoreCase = true) }
+
+    fun isNonPlayerWidget(url: String): Boolean = widgetHosts.any { url.contains(it, ignoreCase = true) }
 
     fun isBlockedResource(url: String): Boolean = blockedExt.containsMatchIn(url) || isAd(url)
 

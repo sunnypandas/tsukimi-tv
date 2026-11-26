@@ -18,6 +18,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 /**
  * Bangumi API（https://api.bgm.tv）。读取接口匿名可用，收藏与进度需要个人访问令牌。
  */
+/** Bangumi 搜索每页最多返回 20 条。 */
+const val SEARCH_PAGE_SIZE = 20
+
+/** Bangumi 搜索最多能翻到的位置（服务端限制）。 */
+const val SEARCH_MAX_OFFSET = 1000
+
 class BangumiApi(
     private val http: OkHttpClient,
     private val tokenProvider: () -> String?,
@@ -38,6 +44,14 @@ class BangumiApi(
 
     suspend fun subject(id: Int): BgmSubject =
         AppJson.decodeFromString(BgmSubject.serializer(), http.fetchText(request("$base/v0/subjects/$id").build()))
+
+    /** 关联的动画条目，按关系排序（前传、续集在前）。 */
+    suspend fun related(subjectId: Int): List<BgmRelated> {
+        val text = http.fetchText(request("$base/v0/subjects/$subjectId/subjects").build())
+        return AppJson.decodeFromString(ListSerializer(BgmRelated.serializer()), text)
+            .filter { it.type == 2 }
+            .sortedBy { it.order }
+    }
 
     /** 正片（type=0）全部分集。 */
     suspend fun episodes(subjectId: Int): List<BgmEpisode> {
@@ -61,16 +75,25 @@ class BangumiApi(
         return all.sortedBy { it.sort }
     }
 
-    suspend fun search(keyword: String, limit: Int = 40): List<BgmSlimSubject> {
-        val body = buildJsonObject {
-            put("keyword", keyword)
-            put("sort", "match")
-            putJsonObject("filter") { put("type", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(2)) }) }
-        }.toString()
-        val url = "$base/v0/search/subjects?limit=$limit"
+    /**
+     * 条目搜索（支持筛选）。Bangumi 每页最多 20 条，最多只能翻到第 1000 条左右；
+     * 关键词可以为空，此时就是“按条件浏览”。
+     */
+    suspend fun searchPage(
+        keyword: String,
+        filters: SubjectFilters = SubjectFilters(),
+        offset: Int = 0,
+        limit: Int = SEARCH_PAGE_SIZE,
+    ): BgmPaged<BgmSlimSubject> {
+        val body = SubjectSearchRequest.body(keyword, filters).toString()
+        val url = "$base/v0/search/subjects?limit=$limit&offset=$offset"
         val text = http.fetchText(request(url).post(body.toRequestBody(jsonType)).build())
-        return AppJson.decodeFromString(BgmPaged.serializer(BgmSlimSubject.serializer()), text).data
+        return AppJson.decodeFromString(BgmPaged.serializer(BgmSlimSubject.serializer()), text)
     }
+
+    /** 只按关键词搜第一页（选源匹配等场景用）。 */
+    suspend fun search(keyword: String): List<BgmSlimSubject> =
+        searchPage(keyword, SubjectFilters(sort = SearchSort.Match)).data
 
     suspend fun me(token: String): BgmUser {
         val req = Request.Builder().url("$base/v0/me")
@@ -80,7 +103,14 @@ class BangumiApi(
     }
 
     suspend fun collections(username: String, type: CollectionType, offset: Int = 0, limit: Int = 50): BgmPaged<BgmUserCollection> {
-        val url = "$base/v0/users/$username/collections?subject_type=2&type=${type.code}&limit=$limit&offset=$offset"
+        val url = "$base/v0/users".toHttpUrl().newBuilder()
+            .addPathSegment(username)
+            .addPathSegment("collections")
+            .addQueryParameter("subject_type", "2")
+            .addQueryParameter("type", type.code.toString())
+            .addQueryParameter("limit", limit.toString())
+            .addQueryParameter("offset", offset.toString())
+            .build().toString()
         return AppJson.decodeFromString(
             BgmPaged.serializer(BgmUserCollection.serializer()),
             http.fetchText(request(url).build()),
@@ -89,9 +119,14 @@ class BangumiApi(
 
     /** 当前用户对某条目的收藏；未收藏返回 null。 */
     suspend fun collectionOf(username: String, subjectId: Int): BgmUserCollection? = try {
+        val url = "$base/v0/users".toHttpUrl().newBuilder()
+            .addPathSegment(username)
+            .addPathSegment("collections")
+            .addPathSegment(subjectId.toString())
+            .build().toString()
         AppJson.decodeFromString(
             BgmUserCollection.serializer(),
-            http.fetchText(request("$base/v0/users/$username/collections/$subjectId").build()),
+            http.fetchText(request(url).build()),
         )
     } catch (e: HttpException) {
         if (e.code == 404) null else throw e

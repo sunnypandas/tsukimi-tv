@@ -18,6 +18,9 @@ import com.panpan.tsukimi.ui.nav.LocalNavEntry
 class FocusRegistry {
     internal val requesters = HashMap<String, FocusRequester>()
 
+    /** 当前获得焦点的条目。 */
+    internal var focused: String? = null
+
     /** 尝试把焦点送到 key 对应的节点；节点尚未组合时返回 false。 */
     fun request(key: String): Boolean = requesters[key]?.tryFocus() ?: false
 }
@@ -38,7 +41,12 @@ fun Modifier.focusMemory(key: String): Modifier {
     }
     return this
         .focusRequester(requester)
-        .onFocusChanged { if (it.isFocused) entry.focusKey = key }
+        .onFocusChanged {
+            if (it.isFocused) {
+                entry.focusKey = key
+                registry?.focused = key
+            }
+        }
 }
 
 /**
@@ -53,7 +61,14 @@ fun RestoreFocus(registry: FocusRegistry, defaultKey: String?, ready: Boolean) {
         val wanted = listOfNotNull(entry.focusKey, defaultKey)
         if (wanted.isEmpty()) return@LaunchedEffect
         repeat(30) {
-            if (wanted.any { registry.request(it) }) return@LaunchedEffect
+            val hit = wanted.firstOrNull { registry.request(it) }
+            if (hit != null) {
+                // 焦点从外面进入列表时，列表的焦点恢复器（focusRestorer）可能把它改到自己记住的
+                // 或默认的那一项。此时焦点已经在列表里了，再请求一次就能落到真正要的那一项。
+                withFrameNanos { }
+                if (registry.focused != hit) registry.request(hit)
+                return@LaunchedEffect
+            }
             withFrameNanos { }
         }
     }

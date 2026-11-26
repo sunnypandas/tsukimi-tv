@@ -70,10 +70,10 @@ class DanmakuEngine {
         if (items.isEmpty()) return
         val scrollDuration = (8000 / cfg.speed).toLong()
         val fixedDuration = 4000L
-        // 拖动或回退：重新对齐
+        // 拖动或回退：重新对齐（回看最近 1.5s 窗口，保证暂停调整或定位后画面上有当前弹幕）
         if (lastPos == Long.MIN_VALUE || pos < lastPos - 300 || pos > lastPos + 2000) {
             active.clear()
-            cursor = lowerBound(pos)
+            cursor = lowerBound((pos - 1500).coerceAtLeast(0))
         }
         lastPos = pos
 
@@ -149,7 +149,7 @@ class DanmakuEngine {
 }
 
 /**
- * 弹幕层。[clock] 返回当前播放进度（毫秒），每帧读取一次。
+ * 弹幕层。[clock] 返回当前播放进度（毫秒）；仅在 [playing] 为 true 时驱动帧循环，暂停时静态绘制避免空转发热。
  */
 @Composable
 fun DanmakuLayer(
@@ -157,6 +157,7 @@ fun DanmakuLayer(
     config: DanmakuConfig,
     clock: () -> Long,
     modifier: Modifier = Modifier,
+    playing: Boolean = true,
 ) {
     val engine = remember { DanmakuEngine() }
     val density = LocalDensity.current
@@ -179,7 +180,11 @@ fun DanmakuLayer(
 
     if (!config.enabled || items.isEmpty()) return
     var frame by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(playing) {
+        if (!playing) {
+            frame++
+            return@LaunchedEffect
+        }
         while (true) withFrameMillis { frame = it }
     }
     val offsetMs = (config.offsetSeconds * 1000).toLong()

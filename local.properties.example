@@ -3,3 +3,9 @@
 # 不填也能编译运行，之后可以在「设置 → 手机控制台」里填写。
 dandanplay.appId=
 dandanplay.appSecret=
+
+# 可选：自定义 Release 签名（换电脑或 CI 构建时仍可覆盖安装；不填则默认用本机 debug 签名）
+# signing.storeFile=release.jks
+# signing.storePassword=
+# signing.keyAlias=
+# signing.keyPassword=

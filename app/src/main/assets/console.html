@@ -3,22 +3,33 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>月见 · 手机控制台</title>
 <style>
-  :root { color-scheme: dark; --bg:#0e1118; --card:#181d29; --line:#2a3142; --fg:#e8ebf2; --dim:#9aa3b5; --acc:#f3d27a; }
+  :root { color-scheme: dark; --bg:#0e1118; --card:#181d29; --line:#2a3142; --fg:#e8ebf2; --dim:#9aa3b5; --acc:#f3d27a; --bad:#ff8a80; }
   * { box-sizing: border-box; }
   body { margin: 0; font: 16px/1.5 -apple-system, "PingFang SC", "Noto Sans SC", sans-serif; background: var(--bg); color: var(--fg); }
   header { padding: 20px 16px 8px; }
   header h1 { margin: 0; font-size: 22px; } header p { margin: 4px 0 0; color: var(--dim); font-size: 14px; }
   section { margin: 12px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  section.hot { border-color: var(--acc); }
   h2 { margin: 0 0 8px; font-size: 17px; }
   p.hint { margin: 0 0 10px; color: var(--dim); font-size: 14px; }
   a { color: var(--acc); }
   input, textarea { width: 100%; padding: 12px; margin: 4px 0 10px; border-radius: 10px; border: 1px solid var(--line); background: #0b0e14; color: var(--fg); font-size: 16px; }
+  input[type=range] { padding: 0; margin: 10px 0; accent-color: var(--acc); }
+  input[type=file] { padding: 10px; }
   textarea { min-height: 120px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
-  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; background: var(--acc); color: #1a1a1a; font-size: 16px; font-weight: 600; }
+  button, a.btn { display: block; width: 100%; padding: 12px; border: 0; border-radius: 10px; background: var(--acc); color: #1a1a1a; font-size: 16px; font-weight: 600; text-align: center; text-decoration: none; }
+  button.sub { background: #2a3142; color: var(--fg); }
+  .row { display: flex; gap: 8px; margin-bottom: 8px; } .row > * { flex: 1; }
+  .big { font-size: 22px; padding: 16px 0; }
   #status { font-size: 14px; color: var(--dim); }
-  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #000c; padding: 10px 18px; border-radius: 20px; display: none; }
+  #capImg { display: block; max-width: 100%; height: 72px; background: #fff; border-radius: 8px; padding: 4px; margin: 6px 0 10px; image-rendering: pixelated; }
+  .bad { color: var(--bad); }
+  .time { display: flex; justify-content: space-between; color: var(--dim); font-size: 14px; }
+  .hidden { display: none; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #000c; padding: 10px 18px; border-radius: 20px; display: none; z-index: 9; }
 </style>
 </head>
 <body>
@@ -26,6 +37,43 @@
   <h1>🌙 月见 · 手机控制台</h1>
   <p id="status">正在读取电视状态…</p>
 </header>
+
+<section id="capBox" class="hot hidden">
+  <h2>🔒 片源验证码 · <span id="capRule"></span></h2>
+  <img id="capImg" alt="验证码">
+  <p id="capWrong" class="bad hidden">验证码不对，请再试一次</p>
+  <input id="capCode" placeholder="输入图片中的字符" autocomplete="off" autocapitalize="off" enterkeyhint="send">
+  <button onclick="post('/api/captcha', {code: v('capCode')}); document.getElementById('capCode').value=''">提交</button>
+</section>
+
+<section id="pendBox" class="hidden">
+  <h2>等待验证的片源</h2>
+  <p class="hint">这些站点搜索时要求输入验证码，点一下在电视上开始验证，验证码会出现在这里。</p>
+  <div id="pendList"></div>
+</section>
+
+<section id="remote" class="hot hidden">
+  <h2>📺 遥控</h2>
+  <p id="npTitle" style="margin:0"></p>
+  <p id="npEp" class="hint"></p>
+  <input id="seek" type="range" min="0" max="1000" value="0">
+  <div class="time"><span id="tPos">0:00</span><span id="tDur">0:00</span></div>
+  <div class="row" style="margin-top:10px">
+    <button class="sub big" onclick="cmd('seek', -10000)">⏪ 10s</button>
+    <button class="big" id="btnPlay" onclick="cmd('toggle')">⏯</button>
+    <button class="sub big" onclick="cmd('seek', 10000)">10s ⏩</button>
+  </div>
+  <div class="row">
+    <button class="sub" onclick="cmd('prev')">上一集</button>
+    <button class="sub" onclick="cmd('skipIntro')">跳过片头</button>
+    <button class="sub" onclick="cmd('next')">下一集</button>
+  </div>
+  <div class="row">
+    <button class="sub" onclick="cmd('seek', -85000)">⏪ 85s</button>
+    <button class="sub" id="btnDm" onclick="cmd('danmaku')">弹幕</button>
+    <button class="sub" onclick="cmd('seek', 85000)">85s ⏩</button>
+  </div>
+</section>
 
 <section>
   <h2>搜索番剧</h2>
@@ -36,17 +84,63 @@
 
 <section>
   <h2>登录 Bangumi</h2>
-  <p class="hint">1. 打开 <a href="https://next.bgm.tv/demo/access-token" target="_blank">next.bgm.tv/demo/access-token</a> 登录并创建令牌（有效期选最长）。<br>2. 把令牌粘贴到下面。</p>
+  <p class="hint">1. 打开 <a href="https://next.bgm.tv/demo/access-token" target="_blank" rel="noopener noreferrer">next.bgm.tv/demo/access-token</a> 登录并创建令牌（有效期选最长）。<br>2. 把令牌粘贴到下面。</p>
   <input id="token" placeholder="个人访问令牌" autocomplete="off">
   <button onclick="post('/api/bangumi-token', {token: v('token')})">保存到电视</button>
 </section>
 
 <section>
-  <h2>弹弹play 凭证</h2>
-  <p class="hint">在 <a href="https://doc.dandanplay.com/open/" target="_blank">弹弹play 开放平台</a> 申请 AppId 与 AppSecret 后填写，用于加载弹幕。</p>
+  <h2>弹幕服务</h2>
+  <p id="danmakuProviderStatus" class="hint" aria-live="polite">正在读取弹幕服务…</p>
+  <div class="row" role="group" aria-label="选择弹幕服务">
+    <button id="providerDandan" class="sub" aria-pressed="false" onclick="post('/api/danmaku-provider', {provider: 'DANDANPLAY'})">弹弹 Play 直连</button>
+    <button id="providerApi" class="sub" aria-pressed="false" onclick="post('/api/danmaku-provider', {provider: 'DANMU_API'})">聚合弹幕 API</button>
+  </div>
+</section>
+
+<section>
+  <h2>弹弹 Play 直连凭证</h2>
+  <p class="hint">在 <a href="https://doc.dandanplay.com/open/" target="_blank" rel="noopener noreferrer">弹弹play 开放平台</a> 申请 AppId 与 AppSecret 后填写，用于加载弹幕。</p>
   <input id="appId" placeholder="AppId" autocomplete="off">
-  <input id="appSecret" placeholder="AppSecret" autocomplete="off">
+  <input id="appSecret" type="password" placeholder="AppSecret" autocomplete="off">
   <button onclick="post('/api/dandan', {appId: v('appId'), appSecret: v('appSecret')})">保存到电视</button>
+</section>
+
+<section>
+  <h2>Danmu API 配置</h2>
+  <p id="danmuApiStatus" class="hint"></p>
+  <p class="hint">可填写服务地址及 Token，也可粘贴自带 Token 的完整服务地址。保存后可在上方选择聚合弹幕 API。</p>
+  <form onsubmit="saveDanmuApi(event)">
+    <input id="danmuApiUrl" type="url" aria-label="Danmu API 服务地址" placeholder="https://danmu.example.com" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <input id="danmuApiToken" type="password" aria-label="Danmu API Token（可选）" placeholder="Token（可选）" autocomplete="off">
+    <div class="row">
+      <button type="submit">保存到电视</button>
+      <button type="button" id="clearDanmuApi" class="sub hidden" onclick="clearDanmuApiConfig()">清除配置</button>
+    </div>
+  </form>
+</section>
+
+<section>
+  <h2>WebDAV 备份与同步</h2>
+  <p class="hint">观看记录、断点、片头片尾标记、弹幕来源和播放/弹幕设置会存到 WebDAV 的 tsukimi/backup.json。多台电视填同一个地址就能互相接着看。令牌和密码不会写进备份。<br>坚果云示例：https://dav.jianguoyun.com/dav/（密码用"应用密码"）。</p>
+  <input id="davUrl" placeholder="https://dav.example.com/dav/" autocomplete="off" autocapitalize="off">
+  <input id="davUser" placeholder="用户名" autocomplete="off" autocapitalize="off">
+  <input id="davPass" type="password" placeholder="密码" autocomplete="off">
+  <button onclick="post('/api/webdav', {url: v('davUrl'), user: v('davUser'), password: document.getElementById('davPass').value})">保存并连接</button>
+  <div class="row" style="margin-top:8px">
+    <button class="sub" onclick="post('/api/webdav-action', {action: 'backup'})">立即备份</button>
+    <button class="sub" onclick="if (confirm('用备份里的设置覆盖电视上的设置？观看记录会合并，不会丢失。')) post('/api/webdav-action', {action: 'restore'})">从备份恢复</button>
+  </div>
+</section>
+
+<section>
+  <h2>安装新版本</h2>
+  <p class="hint">在手机上下载好新版本的安装包（.apk），在这里上传到电视，电视上会弹出安装确认。第一次需要在电视上允许"月见"安装应用。</p>
+  <input id="apk" type="file" accept=".apk,application/vnd.android.package-archive">
+  <button id="btnUp" onclick="upload()">上传到电视</button>
+  <p class="hint" style="margin-top:14px">或者填一个更新清单地址（JSON：versionCode、versionName、url、notes），以后在电视「设置」里检查更新。</p>
+  <input id="updUrl" placeholder="https://…/tsukimi/update.json" autocomplete="off" autocapitalize="off">
+  <button class="sub" onclick="post('/api/update-url', {url: v('updUrl')})">保存更新地址</button>
 </section>
 
 <section>
@@ -63,25 +157,95 @@
   <button onclick="post('/api/rule-json', {json: v('rule')})">导入到电视</button>
 </section>
 
+<section>
+  <h2>诊断日志</h2>
+  <p class="hint">播放不了、闪退时下载一份日志（设备信息、最近的崩溃和运行日志），方便排查。</p>
+  <a class="btn" id="logLink" href="#" download="tsukimi-log.txt">下载诊断日志</a>
+</section>
+
 <div id="toast"></div>
 <script>
   const k = new URLSearchParams(location.search).get('k') || '';
-  const v = id => document.getElementById(id).value.trim();
-  function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.style.display = 'block'; setTimeout(() => t.style.display = 'none', 2200); }
-  async function post(path, body) {
+  const q = '?k=' + encodeURIComponent(k);
+  const $ = id => document.getElementById(id);
+  const v = id => $(id).value.trim();
+  $('logLink').href = '/api/logs' + q;
+  function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2400); }
+  function fmt(ms) { const s = Math.max(0, Math.floor(ms / 1000)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); }
+  async function post(path, body, quiet) {
     try {
-      const r = await fetch(path + '?k=' + encodeURIComponent(k), { method: 'POST', headers: {'Content-Type': 'application/json; charset=utf-8'}, body: JSON.stringify(body) });
-      const j = await r.json(); toast(j.msg || (j.ok ? '已发送' : '失败')); setTimeout(loadStatus, 1500);
+      const r = await fetch(path + q, { method: 'POST', headers: {'Content-Type': 'application/json; charset=utf-8'}, body: JSON.stringify(body) });
+      const j = await r.json(); if (!quiet) toast(j.msg || (j.ok ? '已发送' : '失败')); setTimeout(load, 600);
     } catch (e) { toast('发送失败：' + e); }
   }
-  async function loadStatus() {
-    try {
-      const r = await fetch('/api/status?k=' + encodeURIComponent(k)); const s = await r.json();
-      document.getElementById('status').textContent = Object.entries(s).map(([a, b]) => a + '：' + b).join(' · ');
-    } catch (e) { document.getElementById('status').textContent = '无法连接电视'; }
+  function cmd(c, value) { post('/api/player', {cmd: c, value: value || 0}, true); }
+  function saveDanmuApi(event) {
+    event.preventDefault();
+    post('/api/danmu-api', {url: v('danmuApiUrl'), token: v('danmuApiToken')});
   }
-  document.getElementById('kw').addEventListener('keydown', e => { if (e.key === 'Enter') post('/api/search', {keyword: v('kw')}); });
-  loadStatus();
+  function clearDanmuApiConfig() {
+    $('danmuApiUrl').value = '';
+    $('danmuApiToken').value = '';
+    post('/api/danmu-api', {url: '', token: ''});
+  }
+  function upload() {
+    const f = $('apk').files[0]; if (!f) { toast('先选择安装包'); return; }
+    const fd = new FormData(); fd.append('apk', f);
+    const x = new XMLHttpRequest(); const b = $('btnUp');
+    x.upload.onprogress = e => { if (e.lengthComputable) b.textContent = '上传中 ' + Math.round(e.loaded * 100 / e.total) + '%'; };
+    x.onload = () => { b.textContent = '上传到电视'; try { toast(JSON.parse(x.responseText).msg) } catch (e) { toast('上传完成') } };
+    x.onerror = () => { b.textContent = '上传到电视'; toast('上传失败'); };
+    x.open('POST', '/api/upload-apk' + q); x.send(fd);
+  }
+  let seeking = false, lastCap = '', filled = false;
+  $('seek').addEventListener('input', () => { seeking = true; $('tPos').textContent = fmt($('seek').value * ($('seek').dataset.dur || 0) / 1000); });
+  $('seek').addEventListener('change', () => { cmd('seekTo', Math.round($('seek').value * ($('seek').dataset.dur || 0) / 1000)); setTimeout(() => seeking = false, 1500); });
+  async function load() {
+    let s;
+    try { const r = await fetch('/api/status' + q); s = await r.json(); }
+    catch (e) { $('status').textContent = '无法连接电视'; return; }
+    $('status').textContent = Object.entries(s.status || {}).map(([a, b]) => a + '：' + b).join(' · ');
+    const usingDanmuApi = s.danmakuProvider === 'DANMU_API';
+    const providerStatus = '当前使用' + (usingDanmuApi ? '聚合弹幕 API' : '弹弹 Play 直连');
+    if ($('danmakuProviderStatus').textContent !== providerStatus) $('danmakuProviderStatus').textContent = providerStatus;
+    $('providerDandan').classList.toggle('sub', usingDanmuApi);
+    $('providerDandan').setAttribute('aria-pressed', String(!usingDanmuApi));
+    $('providerApi').classList.toggle('sub', !usingDanmuApi);
+    $('providerApi').setAttribute('aria-pressed', String(usingDanmuApi));
+    $('danmuApiStatus').textContent = s.danmuApiConfigured ? '已配置' : '未配置';
+    $('clearDanmuApi').classList.toggle('hidden', !s.danmuApiConfigured);
+    // 验证码
+    const c = s.captcha;
+    $('capBox').classList.toggle('hidden', !c);
+    if (c) {
+      $('capRule').textContent = c.rule; $('capWrong').classList.toggle('hidden', !c.wrong);
+      if (c.image !== lastCap) { lastCap = c.image; $('capImg').src = c.image; $('capCode').value = ''; $('capCode').focus(); }
+    }
+    const pend = (s.captchaPending || []).filter(n => !c || n !== c.rule);
+    $('pendBox').classList.toggle('hidden', pend.length === 0 || !!c);
+    $('pendList').innerHTML = '';
+    pend.forEach(n => { const b = document.createElement('button'); b.className = 'sub'; b.style.marginBottom = '8px'; b.textContent = '验证 ' + n; b.onclick = () => post('/api/captcha-start', {rule: n}); $('pendList').appendChild(b); });
+    // 遥控
+    const p = s.player;
+    $('remote').classList.toggle('hidden', !p);
+    if (p) {
+      $('npTitle').textContent = p.title; $('npEp').textContent = p.episode;
+      $('btnPlay').textContent = p.playing ? '❚❚' : '▶';
+      $('btnDm').textContent = p.danmaku ? '弹幕：开' : '弹幕：关';
+      $('tDur').textContent = fmt(p.duration); $('seek').dataset.dur = p.duration;
+      if (!seeking) { $('tPos').textContent = fmt(p.position); $('seek').value = p.duration > 0 ? Math.round(p.position * 1000 / p.duration) : 0; }
+    }
+    // 只在第一次填入已有设置，避免覆盖正在输入的内容
+    if (!filled) {
+      filled = true;
+      if (s.webdav) { $('davUrl').value = s.webdav.url || ''; $('davUser').value = s.webdav.user || ''; if (s.webdav.hasPassword) $('davPass').placeholder = '密码（已保存，留空表示不修改）'; }
+      $('updUrl').value = s.updateUrl || '';
+    }
+  }
+  $('kw').addEventListener('keydown', e => { if (e.key === 'Enter') post('/api/search', {keyword: v('kw')}); });
+  $('capCode').addEventListener('keydown', e => { if (e.key === 'Enter') { post('/api/captcha', {code: v('capCode')}); $('capCode').value = ''; } });
+  load();
+  setInterval(() => { if (!document.hidden) load(); }, 1500);
 </script>
 </body>
 </html>

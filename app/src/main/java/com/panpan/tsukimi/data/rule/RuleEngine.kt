@@ -32,13 +32,18 @@ import java.net.URLEncoder
 class RuleEngine(private val http: OkHttpClient) {
 
     suspend fun search(rule: KazumiRule, keyword: String): List<SearchItem> = withContext(Dispatchers.IO) {
+        val request = if (rule.usesApiSearch) {
+            val cfg = rule.searchApiConfig ?: throw RuleException.Format(rule.name, "缺少 searchApiConfig")
+            buildApiRequest(rule, cfg.request, mapOf("keyword" to keyword))
+        } else {
+            buildXpathSearchRequest(rule, keyword)
+        }
+        // 验证页用 GET 打开：POST 搜索的站点退回到首页
+        val verifyUrl = if (request.method == "GET") request.url.toString() else rule.baseUrl
         val raw = try {
-            if (rule.usesApiSearch) {
-                val cfg = rule.searchApiConfig ?: throw RuleException.Format(rule.name, "缺少 searchApiConfig")
-                execute(rule, buildApiRequest(rule, cfg.request, mapOf("keyword" to keyword)))
-            } else {
-                execute(rule, buildXpathSearchRequest(rule, keyword))
-            }
+            execute(rule, request)
+        } catch (e: RuleException.Captcha) {
+            throw RuleException.Captcha(rule.name, verifyUrl)
         } catch (e: RuleException) {
             throw e
         } catch (e: IOException) {
@@ -46,6 +51,8 @@ class RuleEngine(private val http: OkHttpClient) {
         }
         val items = try {
             if (rule.usesApiSearch) parseApiSearch(rule, raw) else parseXpathSearch(rule, raw)
+        } catch (e: RuleException.Captcha) {
+            throw RuleException.Captcha(rule.name, verifyUrl)
         } catch (e: RuleException) {
             throw e
         } catch (e: Exception) {
@@ -194,8 +201,8 @@ class RuleEngine(private val http: OkHttpClient) {
         if (!cfg.enabled) return
         val value = cfg.captchaDetectValue.trim()
         val hit = when {
-            value.isNotEmpty() && cfg.captchaDetectType == "text" -> html.contains(value)
-            value.isNotEmpty() && cfg.captchaDetectType == "regex" ->
+            value.isNotEmpty() && cfg.detectKind == AntiCrawlerConfig.DETECT_TEXT -> html.contains(value)
+            value.isNotEmpty() && cfg.detectKind == AntiCrawlerConfig.DETECT_REGEX ->
                 runCatching { Regex(value, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).containsMatchIn(html) }.getOrDefault(false)
             value.isNotEmpty() -> runCatching { doc.selN(value).isNotEmpty() }.getOrDefault(false)
             else -> listOf(cfg.captchaImage, cfg.captchaButton).filter { it.isNotBlank() }

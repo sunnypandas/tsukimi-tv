@@ -7,13 +7,18 @@ import com.panpan.tsukimi.core.fetchText
 import com.panpan.tsukimi.data.store.JsonFileStore
 import com.panpan.tsukimi.data.store.RuleState
 import com.panpan.tsukimi.data.store.SettingsStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -43,14 +48,26 @@ class RuleRepository(
         MapSerializer(String.serializer(), RuleState.serializer()),
     ) { emptyMap() }
 
-    private val _rules = MutableStateFlow(loadAll())
+    private val _rules = MutableStateFlow<List<InstalledRule>>(emptyList())
     val rules: StateFlow<List<InstalledRule>> = _rules.asStateFlow()
 
     private val _syncing = MutableStateFlow(false)
     val syncing: StateFlow<Boolean> = _syncing.asStateFlow()
+    private val syncMutex = Mutex()
+    private val loaded = CompletableDeferred<Unit>()
 
-    /** 参与自动选源的规则（启用且不需要验证码）。 */
-    fun activeRules(): List<KazumiRule> = _rules.value.filter { it.state.enabled && !it.rule.needsCaptcha }.map { it.rule }
+    init {
+        ioScope.launch {
+            stateStore.awaitLoaded()
+            _rules.value = loadAll()
+            loaded.complete(Unit)
+        }
+    }
+
+    suspend fun awaitLoaded() = loaded.await()
+
+    /** 参与自动选源的规则。有验证码的站点也参与：遇到验证页时交给 CaptchaSolver。 */
+    fun activeRules(): List<KazumiRule> = _rules.value.filter { it.state.enabled }.map { it.rule }
 
     fun find(name: String): KazumiRule? = _rules.value.firstOrNull { it.rule.name == name }?.rule
 
@@ -60,7 +77,7 @@ class RuleRepository(
         val states = runCatching { stateStore.value }.getOrDefault(emptyMap())
         return dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
             runCatching { AppJson.decodeFromString(KazumiRule.serializer(), f.readText()) }.getOrNull()
-        }.map { r -> InstalledRule(r, states[r.name] ?: RuleState(enabled = !r.needsCaptcha, version = r.version)) }
+        }.map { r -> InstalledRule(r, states[r.name] ?: RuleState(enabled = true, version = r.version)) }
             .sortedBy { it.rule.name.lowercase() }
     }
 
@@ -68,24 +85,42 @@ class RuleRepository(
         _rules.value = withContext(Dispatchers.IO) { loadAll() }
     }
 
+    /**
+     * 0.3.0 起验证码站点可以在电视上完成验证：旧版本默认停用的这类规则启用一次。
+     * 用标记文件保证只做一次，之后尊重用户的选择。
+     */
+    suspend fun enableCaptchaRulesOnce(marker: File) {
+        loaded.await()
+        if (marker.exists()) return
+        val names = _rules.value.filter { it.rule.needsCaptcha && !it.state.enabled }.map { it.rule.name }
+        if (names.isNotEmpty()) {
+            stateStore.update { m -> m + names.associateWith { (m[it] ?: RuleState()).copy(enabled = true) } }
+            reload()
+        }
+        withContext(Dispatchers.IO) { marker.writeText("1") }
+    }
+
     suspend fun setEnabled(name: String, enabled: Boolean) {
+        loaded.await()
         stateStore.update { it + (name to (it[name] ?: RuleState()).copy(enabled = enabled)) }
         reload()
     }
 
     /** 导入单条规则 JSON（来自手机控制台）。 */
     suspend fun importRule(json: String, custom: Boolean = true): KazumiRule {
+        loaded.await()
         val rule = AppJson.decodeFromString(KazumiRule.serializer(), json)
         require(rule.name.isNotBlank()) { "规则缺少 name" }
         withContext(Dispatchers.IO) { fileOf(rule.name).writeText(json) }
         stateStore.update {
-            it + (rule.name to RuleState(enabled = !rule.needsCaptcha, version = rule.version, custom = custom))
+            it + (rule.name to RuleState(enabled = true, version = rule.version, custom = custom))
         }
         reload()
         return rule
     }
 
     suspend fun remove(name: String) {
+        loaded.await()
         withContext(Dispatchers.IO) { fileOf(name).delete() }
         stateStore.update { it - name }
         reload()
@@ -122,7 +157,8 @@ class RuleRepository(
      * @param installNew 是否安装本地还没有的规则（首次启动为 true）。
      */
     suspend fun sync(installNew: Boolean = true): SyncResult {
-        if (_syncing.value) return SyncResult(0, 0, 0, "")
+        loaded.await()
+        if (!syncMutex.tryLock()) return SyncResult(0, 0, 0, "")
         _syncing.value = true
         try {
             var lastError: Throwable? = null
@@ -155,7 +191,7 @@ class RuleRepository(
                                     val prev = installed[e.name]?.state
                                     stateStore.update {
                                         it + (rule.name to RuleState(
-                                            enabled = prev?.enabled ?: !rule.needsCaptcha,
+                                            enabled = prev?.enabled ?: true,
                                             version = rule.version,
                                         ))
                                     }
@@ -177,10 +213,12 @@ class RuleRepository(
             throw lastError ?: IllegalStateException("没有可用的规则仓库")
         } finally {
             _syncing.value = false
+            syncMutex.unlock()
         }
     }
 
     companion object {
         private const val TAG = "RuleRepository"
+        private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 }

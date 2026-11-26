@@ -160,3 +160,24 @@ data class BgmUserCollection(
 
 @Serializable
 data class BgmUserEpisode(val episode: BgmEpisode, val type: Int = 0)
+
+/** 关联条目（前传、续集、剧场版等）。 */
+@Serializable
+data class BgmRelated(
+    val id: Int,
+    val type: Int = 0,
+    val name: String = "",
+    @SerialName("name_cn") val nameCn: String = "",
+    val images: BgmImages? = null,
+    val relation: String = "",
+) {
+    val displayName: String get() = nameCn.ifBlank { name }
+
+    /** 越小越靠前：先前传/续集，再剧场版、番外，最后衍生。 */
+    val order: Int
+        get() = RELATION_ORDER.indexOf(relation).let { if (it < 0) RELATION_ORDER.size else it }
+
+    companion object {
+        private val RELATION_ORDER = listOf("前传", "续集", "主线故事", "剧场版", "总集篇", "番外篇", "全集", "不同演绎", "角色出演", "相同世界观", "衍生", "其他")
+    }
+}

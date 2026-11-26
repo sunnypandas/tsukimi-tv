@@ -109,10 +109,8 @@ object DebugBridge {
             if (injectDenied) throw SecurityException("denied")
             instrumentation.sendKeyDownUpSync(code)
         } catch (e: Exception) {
-            // 新系统不允许应用给自己注入事件：退回到直接分发给 Activity（只提示一次）
             if (!injectDenied) Log.w(TAG, "注入按键失败，改为直接分发: ${e.message}")
             injectDenied = true
-            // 点调试按钮本身会进入触屏模式；真实遥控器是非触屏模式，这里尽量切回去
             runCatching { instrumentation.setInTouchMode(false); Thread.sleep(150) }
                 .onSuccess { if (!touchModeLogged) { touchModeLogged = true; Log.i(TAG, "已切到非触屏模式（模拟遥控器）") } }
                 .onFailure { if (!touchModeWarned) { touchModeWarned = true; Log.w(TAG, "无法退出触屏模式: ${it.message}") } }
@@ -120,7 +118,6 @@ object DebugBridge {
             val latch = CountDownLatch(1)
             main.post {
                 val now = SystemClock.uptimeMillis()
-                // 标成遥控器（SOURCE_DPAD）发出的事件：Compose 文本框等会按遥控器而不是键盘方向键处理
                 act.dispatchKeyEvent(dpadEvent(now, now, KeyEvent.ACTION_DOWN, code))
                 act.dispatchKeyEvent(dpadEvent(now, now + 50, KeyEvent.ACTION_UP, code))
                 latch.countDown()
@@ -178,7 +175,11 @@ object DebugBridge {
         val cmd = arrayOf("logcat", "-d", "-v", "time", "-t", lines.toString(), "--pid=${android.os.Process.myPid()}")
         val text = runCatching {
             val p = Runtime.getRuntime().exec(cmd)
-            p.inputStream.bufferedReader().use { it.readText() }
+            try {
+                p.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                runCatching { p.destroy() }
+            }
         }.getOrElse { "logcat 失败: ${it.message}" }
         if (grep.isNullOrBlank()) return text
         val re = runCatching { Regex(grep, RegexOption.IGNORE_CASE) }.getOrNull()

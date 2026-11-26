@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface Route {
     data object Home : Route
@@ -29,14 +30,20 @@ abstract class ScreenModel {
 }
 
 class NavEntry(val route: Route) {
+    val id: Long = nextId.incrementAndGet()
     val models = HashMap<String, ScreenModel>()
     /** 离开页面时最后获得焦点的条目，返回时恢复。 */
     var focusKey: String? = null
+
+    companion object {
+        private val nextId = AtomicLong(0)
+    }
 }
 
 class Navigator {
     val stack = mutableStateListOf(NavEntry(Route.Home))
     val top: NavEntry get() = stack.last()
+    var onEntryRemoved: ((Long) -> Unit)? = null
 
     fun push(route: Route) {
         // 同一个播放页不重复入栈
@@ -47,7 +54,7 @@ class Navigator {
     /** 播放页之间切换（例如下一集）时替换栈顶，避免返回时层层回退。 */
     fun replace(route: Route) {
         val old = stack.removeAt(stack.lastIndex)
-        old.models.values.forEach { it.clear() }
+        dispose(old)
         stack.add(NavEntry(route))
     }
 
@@ -58,8 +65,13 @@ class Navigator {
     fun pop(): Boolean {
         if (stack.size <= 1) return false
         val old = stack.removeAt(stack.lastIndex)
-        old.models.values.forEach { it.clear() }
+        dispose(old)
         return true
+    }
+
+    private fun dispose(entry: NavEntry) {
+        entry.models.values.forEach { it.clear() }
+        onEntryRemoved?.invoke(entry.id)
     }
 }
 

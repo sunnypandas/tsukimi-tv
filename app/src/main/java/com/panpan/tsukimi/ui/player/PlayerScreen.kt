@@ -33,8 +33,10 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
@@ -55,11 +58,15 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.panpan.tsukimi.data.store.DanmakuProvider
 import com.panpan.tsukimi.source.FinderState
 import com.panpan.tsukimi.source.RuleStatus
 import com.panpan.tsukimi.source.SourceCandidate
@@ -102,22 +109,35 @@ fun PlayerScreen(subjectId: Int, startIndex: Int) {
 
     var panel by remember { mutableStateOf(Panel.None) }
     var bottomTab by remember { mutableStateOf(BottomTab.Episodes) }
-    var osdUntil by remember { mutableLongStateOf(System.currentTimeMillis() + 4000) }
+    var osdShown by remember { mutableStateOf(true) }
+    var osdToken by remember { mutableIntStateOf(0) }
     var seekTarget by remember { mutableStateOf<Long?>(null) }
     var lastBack by remember { mutableLongStateOf(0L) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val rootFocus = remember { FocusRequester() }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(250)
-            now = System.currentTimeMillis()
+    // 电视按 Home 键或切到其他应用进入后台时：自动暂停播放并保存进度
+    DisposableEffect(lifecycleOwner, model) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) model.onBackgrounded()
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
     val ready = phase is PlayerPhase.Playing || phase is PlayerPhase.Buffering
-    val osdVisible = panel == Panel.None && ready && (!isPlaying || now < osdUntil || seekTarget != null)
+    val osdVisible = panel == Panel.None && ready && (!isPlaying || osdShown || seekTarget != null)
     fun showOsd() {
-        osdUntil = System.currentTimeMillis() + 4000
+        osdShown = true
+        osdToken++
+    }
+
+    // 播放状态下 OSD 显示满 4 秒后自动收起（事件驱动，不再 250ms 轮询重组整页）
+    LaunchedEffect(osdToken, isPlaying, ready) {
+        if (osdShown && isPlaying && ready) {
+            delay(4000)
+            osdShown = false
+        }
     }
 
     // 面板关闭后焦点回到播放器根节点
@@ -133,7 +153,7 @@ fun PlayerScreen(subjectId: Int, startIndex: Int) {
         when {
             panel != Panel.None -> panel = Panel.None
             seekTarget != null -> seekTarget = null
-            osdVisible && isPlaying -> osdUntil = 0
+            osdVisible && isPlaying -> osdShown = false
             System.currentTimeMillis() - lastBack < 2000 -> nav.pop()
             else -> {
                 lastBack = System.currentTimeMillis()
@@ -220,11 +240,16 @@ fun PlayerScreen(subjectId: Int, startIndex: Int) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        DanmakuLayer(danmaku, settings.danmaku, clock = { model.player.currentPosition })
+        DanmakuLayer(
+            items = danmaku,
+            config = settings.danmaku,
+            clock = { model.player.currentPosition },
+            playing = isPlaying && phase is PlayerPhase.Playing,
+        )
 
         when (val p = phase) {
-            is PlayerPhase.LoadingInfo -> StatusOverlay(model, "正在加载番剧信息…", null, now)
-            is PlayerPhase.Resolving -> StatusOverlay(model, "正在为你找片源…", p, now)
+            is PlayerPhase.LoadingInfo -> StatusOverlay(model, "正在加载番剧信息…", null)
+            is PlayerPhase.Resolving -> StatusOverlay(model, "正在为你找片源…", p)
             is PlayerPhase.Error -> ErrorOverlay(
                 message = p.message,
                 onRetry = { model.retry() },
@@ -281,6 +306,7 @@ private fun Osd(model: PlayerModel, seekTarget: Long?, isPlaying: Boolean) {
     val danmakuStatus by model.danmakuStatus.collectAsStateWithLifecycle()
     val speed by model.speed.collectAsStateWithLifecycle()
     val ep = episodes.getOrNull(index)
+    val clockFormat = remember { SimpleDateFormat("HH:mm", Locale.CHINA) }
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.fillMaxWidth().align(Alignment.TopStart)
@@ -294,7 +320,7 @@ private fun Osd(model: PlayerModel, seekTarget: Long?, isPlaying: Boolean) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Text(SimpleDateFormat("HH:mm", Locale.CHINA).format(Date()), style = MaterialTheme.typography.headlineSmall, color = Palette.TextDim)
+                Text(clockFormat.format(Date()), style = MaterialTheme.typography.headlineSmall, color = Palette.TextDim)
             }
             val src = playable?.let { "片源：${it.candidate.key} · ${it.roads.getOrNull(it.roadIndex)?.name.orEmpty()}" }.orEmpty()
             Text(listOf(src, danmakuStatus).filter { it.isNotBlank() }.joinToString("    "), style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim)
@@ -337,12 +363,20 @@ private fun Osd(model: PlayerModel, seekTarget: Long?, isPlaying: Boolean) {
 }
 
 @Composable
-private fun StatusOverlay(model: PlayerModel, title: String, resolving: PlayerPhase.Resolving?, now: Long) {
+private fun StatusOverlay(model: PlayerModel, title: String, resolving: PlayerPhase.Resolving?) {
     val subject by model.subject.collectAsStateWithLifecycle()
     val episodes by model.episodes.collectAsStateWithLifecycle()
     val index by model.episodeIndex.collectAsStateWithLifecycle()
     val finderFlow by model.finder.collectAsStateWithLifecycle()
     val finder by (finderFlow ?: EMPTY_FINDER).collectAsStateWithLifecycle()
+    var now by remember(resolving?.startedAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(resolving?.startedAt) {
+        if (resolving == null) return@LaunchedEffect
+        while (true) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
+    }
     Box(Modifier.fillMaxSize().background(Palette.Bg.copy(alpha = 0.92f)), contentAlignment = Alignment.Center) {
         Column(Modifier.widthIn(max = 620.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, style = MaterialTheme.typography.headlineMedium, color = Palette.Moon)
@@ -396,19 +430,30 @@ private fun DanmakuPanel(model: PlayerModel, onChange: (com.panpan.tsukimi.data.
     val graph = LocalGraph.current
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
     val status by model.danmakuStatus.collectAsStateWithLifecycle()
+    var matching by remember(settings.danmakuProvider) { mutableStateOf(false) }
     val first = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(matching) {
+        if (matching) return@LaunchedEffect
         repeat(10) {
             if (first.tryFocus()) return@LaunchedEffect
             withFrameNanos { }
         }
     }
     Column(
-        Modifier.fillMaxHeight().width(420.dp).background(Color(0xF0101420))
-            .padding(top = Dimens.SafeV, start = 20.dp, end = 28.dp),
+        Modifier.fillMaxHeight().width(460.dp).background(Color(0xF0101420))
+            .padding(top = Dimens.SafeV, start = 20.dp, end = 28.dp)
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .focusGroup(),
     ) {
         Text("弹幕", style = MaterialTheme.typography.headlineSmall, color = Palette.Moon)
-        Text(status, style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, modifier = Modifier.padding(bottom = 10.dp))
+        Text(status, style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, maxLines = 2, modifier = Modifier.padding(bottom = 10.dp))
+        if (matching) {
+            DanmakuMatch(model, onDone = { matching = false })
+            return@Column
+        }
+        val binding = remember(status, settings.danmakuProvider, settings.danmuApiUrl, settings.danmuApiToken) {
+            graph.danmaku.binding(model.subjectId)
+        }
         LazyColumn(
             Modifier.focusRestorer(),
             contentPadding = PaddingValues(bottom = 40.dp),
@@ -417,8 +462,109 @@ private fun DanmakuPanel(model: PlayerModel, onChange: (com.panpan.tsukimi.data.
             item {
                 ToggleRow("显示弹幕", settings.danmaku.enabled, { onChange(settings.danmaku.copy(enabled = it)) }, modifier = Modifier.focusRequester(first))
             }
-            item { DanmakuSettingsList(settings.danmaku, onChange, showEnable = false) }
+            item {
+                ActionRow(
+                    "弹幕来源", binding?.animeTitle ?: "自动匹配",
+                    onClick = { matching = true },
+                    hint = "从${settings.danmakuProvider.displayName}搜索并选择对应剧集",
+                )
+            }
+            if (binding != null) item { ActionRow("恢复自动匹配", onClick = { model.unbindDanmaku() }) }
+            item {
+                DanmakuSettingsList(
+                    settings.danmaku, onChange, showEnable = false,
+                    showChConvert = settings.danmakuProvider == DanmakuProvider.DANDANPLAY,
+                )
+            }
             item { ActionRow("重新加载弹幕", onClick = { model.reloadDanmaku() }) }
+        }
+    }
+}
+
+/** 在当前弹幕服务中搜索番剧，再选择与当前集对应的分集。 */
+@Composable
+private fun DanmakuMatch(model: PlayerModel, onDone: () -> Unit) {
+    val subject by model.subject.collectAsStateWithLifecycle()
+    val results by model.danmakuResults.collectAsStateWithLifecycle()
+    val searching by model.danmakuSearching.collectAsStateWithLifecycle()
+    val index by model.episodeIndex.collectAsStateWithLifecycle()
+    var keyword by remember { mutableStateOf(subject?.displayName.orEmpty()) }
+    var anime by remember { mutableStateOf<com.panpan.tsukimi.data.danmaku.DanmakuAnime?>(null) }
+    val fieldFocus = remember { FocusRequester() }
+    val listFocus = remember { FocusRequester() }
+    BackHandler {
+        if (anime != null) anime = null else {
+            model.danmakuResults.value = null
+            onDone()
+        }
+    }
+    LaunchedEffect(Unit) {
+        if (model.danmakuResults.value == null) model.searchDanmaku(keyword)
+        repeat(10) {
+            if (fieldFocus.tryFocus()) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
+    LaunchedEffect(anime, results) {
+        if (anime == null && results.isNullOrEmpty()) return@LaunchedEffect
+        repeat(10) {
+            if (listFocus.tryFocus()) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
+    val a = anime
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (a == null) {
+            com.panpan.tsukimi.ui.components.TvTextField(
+                value = keyword,
+                onValueChange = { keyword = it },
+                placeholder = "番剧名",
+                fieldModifier = Modifier.focusRequester(fieldFocus),
+                imeAction = androidx.compose.ui.text.input.ImeAction.Search,
+                textStyle = MaterialTheme.typography.titleMedium,
+                onSubmit = { model.searchDanmaku(keyword) },
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PillButton(if (searching) "搜索中…" else "搜索", primary = true, onClick = { model.searchDanmaku(keyword) })
+                PillButton("返回", onClick = { model.danmakuResults.value = null; onDone() })
+            }
+            val list = results
+            when {
+                list == null -> {}
+                list.isEmpty() && !searching -> Text("没有搜到，换个名字试试（原名、简称）", color = Palette.TextDim, style = MaterialTheme.typography.bodyMedium)
+                else -> LazyColumn(
+                    Modifier.focusRestorer(listFocus),
+                    contentPadding = PaddingValues(bottom = 40.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    itemsIndexed(list, key = { _, it -> it.animeId }) { i, item ->
+                        ActionRow(
+                            item.title, "${item.episodes.size} 集",
+                            onClick = { anime = item },
+                            modifier = if (i == 0) Modifier.focusRequester(listFocus) else Modifier,
+                        )
+                    }
+                }
+            }
+        } else {
+            Text("《${a.title}》里哪一集对应现在播放的第 ${index + 1} 集？", style = MaterialTheme.typography.titleMedium)
+            Text("之后的集数会按同样的顺序对齐。按返回键重新选番。", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
+            val target = index.coerceIn(0, (a.episodes.size - 1).coerceAtLeast(0))
+            val state = rememberLazyListState(initialFirstVisibleItemIndex = (target - 2).coerceAtLeast(0))
+            LazyColumn(
+                Modifier.focusRestorer(listFocus),
+                state = state,
+                contentPadding = PaddingValues(bottom = 40.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(a.episodes, key = { _, e -> e.episodeId }) { i, e ->
+                    ActionRow(
+                        "第 ${e.number} 话", e.title.take(24),
+                        onClick = { model.bindDanmaku(a, i); onDone() },
+                        modifier = if (i == target) Modifier.focusRequester(listFocus) else Modifier,
+                    )
+                }
+            }
         }
     }
 }
@@ -438,10 +584,14 @@ private fun BottomPanel(
     val index by model.episodeIndex.collectAsStateWithLifecycle()
     val playable by model.playable.collectAsStateWithLifecycle()
     val speed by model.speed.collectAsStateWithLifecycle()
+    val series by model.series.collectAsStateWithLifecycle()
     val finderFlow by model.finder.collectAsStateWithLifecycle()
     val finder by (finderFlow ?: EMPTY_FINDER).collectAsStateWithLifecycle()
     val contentFocus = remember { FocusRequester() }
     val tabFocus = remember { FocusRequester() }
+    val captchaFocus = remember { FocusRequester() }
+    // 验证码弹窗关闭后回到验证码卡片；验证通过后卡片消失，就回到当前片源
+    com.panpan.tsukimi.ui.components.RefocusAfterCaptcha(captchaFocus, contentFocus)
 
     // 面板打开时把焦点放到当前集/当前源；切换 Tab 时焦点留在 Tab 行，按 ↓ 进入内容
     LaunchedEffect(Unit) {
@@ -455,7 +605,9 @@ private fun BottomPanel(
     Column(
         Modifier.fillMaxWidth().fillMaxHeight(0.6f)
             .background(Brush.verticalGradient(listOf(Color(0xF00E1118), Color(0xFC0E1118))))
-            .padding(top = 16.dp, bottom = Dimens.SafeV),
+            .padding(top = 16.dp, bottom = Dimens.SafeV)
+            .focusProperties { onExit = { cancelFocusChange() } }
+            .focusGroup(),
     ) {
         Row(Modifier.padding(horizontal = Dimens.SafeH).focusRestorer(tabFocus).trapHorizontalExit().focusGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             BottomTab.entries.forEach { t ->
@@ -526,6 +678,20 @@ private fun BottomPanel(
                             }
                         }
                     }
+                    // 搜索时遇到验证码的站点：验证后自动重新搜索
+                    itemsIndexed(finder.needsCaptcha, key = { _, n -> "captcha-$n" }) { i, name ->
+                        TvCard(
+                            onClick = { graph.rules.find(name)?.let { graph.captcha.begin(it) } },
+                            modifier = Modifier.width(230.dp).height(100.dp)
+                                .then(if (i == 0) Modifier.focusRequester(captchaFocus) else Modifier),
+                        ) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text("🔒 $name", style = MaterialTheme.typography.titleMedium)
+                                Text("需要验证码", style = MaterialTheme.typography.bodySmall, color = Palette.TextDim)
+                                Text("按确认键验证", style = MaterialTheme.typography.labelSmall, color = Palette.Moon)
+                            }
+                        }
+                    }
                     // 当前源的其他线路
                     if (current != null && current.roads.size > 1) {
                         itemsIndexed(current.roads, key = { i, _ -> "road-$i" }) { i, road ->
@@ -572,7 +738,40 @@ private fun BottomPanel(
                             onIncrease = { scope.launch { graph.settings.update { it.copy(player = it.player.copy(resizeMode = (it.player.resizeMode + 1) % 3)) } } },
                         )
                     }
-                    item { ActionRow("跳过片头", "前进 ${settings.player.introSeconds} 秒", onClick = { model.skipIntro() }) }
+                    item {
+                        ActionRow(
+                            "跳过片头",
+                            if (series.introEndMs > 0) "跳到 ${formatTime(series.introEndMs)}" else "前进 ${settings.player.introSeconds} 秒",
+                            onClick = { model.skipIntro() },
+                        )
+                    }
+                    item {
+                        StepperRow(
+                            "本番片头结束于", if (series.introEndMs > 0) formatTime(series.introEndMs) else "未标记",
+                            onDecrease = { model.adjustIntro(-5_000) },
+                            onIncrease = { model.adjustIntro(5_000) },
+                            hint = "标记后从头播放会自动跳过片头；◀ ▶ 微调 5 秒",
+                        )
+                    }
+                    item { ActionRow("把当前位置记为片头结束", onClick = { model.markIntroEnd() }) }
+                    item {
+                        StepperRow(
+                            "本番片尾长度", if (series.outroMs > 0) "${series.outroMs / 1000} 秒" else "未标记",
+                            onDecrease = { model.adjustOutro(-5_000) },
+                            onIncrease = { model.adjustOutro(5_000) },
+                            hint = "标记后播到片尾直接下一集（需开启自动播放下一集）",
+                        )
+                    }
+                    item { ActionRow("把当前位置记为片尾开始", onClick = { model.markOutroStart() }) }
+                    item { ActionRow("跳过片尾 · 播放下一集", onClick = { model.next() }) }
+                    // 一直显示（没有标记时只是提示）：按下后这一行不会消失，焦点也就不会跳走
+                    item {
+                        val marked = series.introEndMs > 0 || series.outroMs > 0
+                        ActionRow(
+                            "清除本番的片头/片尾标记", if (marked) "" else "没有标记",
+                            onClick = { if (marked) model.clearSeriesMarks() },
+                        )
+                    }
                     item {
                         ToggleRow("自动播放下一集", settings.player.autoNext, { v ->
                             scope.launch { graph.settings.update { it.copy(player = it.player.copy(autoNext = v)) } }

@@ -13,6 +13,7 @@ class TsukimiApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        com.panpan.tsukimi.core.Diagnostics.installCrashHandler(this)
         graph = AppGraph(this)
     }
 

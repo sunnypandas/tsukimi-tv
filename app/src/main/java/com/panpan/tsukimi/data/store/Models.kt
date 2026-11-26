@@ -1,8 +1,12 @@
 package com.panpan.tsukimi.data.store
 
+import com.panpan.tsukimi.data.bangumi.SavedFilter
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /** 所有用户设置；整体以 JSON 存在 DataStore 中。 */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class AppSettings(
     /** 全局界面缩放，远距离观看可调大。 */
@@ -21,8 +25,30 @@ data class AppSettings(
     val lastRuleSyncAt: Long = 0,
     /** 播放超过 85% 时把这一集同步为 Bangumi “看过”。 */
     val syncProgressToBangumi: Boolean = true,
+    /** WebDAV 备份与多设备同步（地址、账号在手机控制台填写）。 */
+    val webdavUrl: String = "",
+    val webdavUser: String = "",
+    val webdavPassword: String = "",
+    val webdavAutoSync: Boolean = true,
+    val lastWebdavSyncAt: Long = 0,
+    /** 检查更新用的清单地址（JSON：versionCode、versionName、url、notes）。 */
+    val updateUrl: String = "",
+    /** 搜索页收藏的筛选条件，显示在快捷入口最前面。 */
+    val savedFilters: List<SavedFilter> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val danmakuProvider: DanmakuProvider = DanmakuProvider.DANDANPLAY,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val danmuApiUrl: String = "",
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val danmuApiToken: String = "",
 ) {
     val bangumiLoggedIn get() = bangumiToken.isNotBlank() && bangumiUsername.isNotBlank()
+}
+
+@Serializable
+enum class DanmakuProvider(val displayName: String) {
+    DANDANPLAY("弹弹 Play 直连"),
+    DANMU_API("聚合弹幕 API"),
 }
 
 @Serializable
@@ -95,7 +121,17 @@ data class RuleHealth(
     val avgResolveMs: Long = 0,
     val lastError: String = "",
     val lastOkAt: Long = 0,
+    /** 最近一次体检（空闲时用固定番剧走一遍 搜索 → 选集 → 解析）。 */
+    val probeAt: Long = 0,
+    /** null 未体检；true 能播；false 不能播。 */
+    val probeOk: Boolean? = null,
+    val probeMs: Long = 0,
+    val probeError: String = "",
 ) {
+    /** 最近两天内体检失败的源排序时降权。 */
+    val probeFailedRecently: Boolean
+        get() = probeOk == false && System.currentTimeMillis() - probeAt < 48 * 3600_000L
+
     /** 带先验的成功率，样本少时不至于过度惩罚。 */
     val successRate: Double
         get() = (searchOk + resolveOk * 2 + 1.0) / (searchOk + searchFail + (resolveOk + resolveFail) * 2 + 2.0)
@@ -109,4 +145,27 @@ data class RuleState(
     val enabled: Boolean = true,
     val version: String = "",
     val custom: Boolean = false,
+)
+
+/** 按番记住的设置：片头结束位置、片尾长度（自动跳过）。 */
+@Serializable
+data class SeriesPrefs(
+    /** 片头在这个位置结束；从头播放时直接跳到这里。 */
+    val introEndMs: Long = 0,
+    /** 片尾长度（从结尾往前算）；播到片尾直接下一集。 */
+    val outroMs: Long = 0,
+    val updatedAt: Long = 0,
+)
+
+/** 手动指定的弹幕来源：弹弹play 的番剧及集数对齐。 */
+@Serializable
+data class DanmakuBinding(
+    val animeId: Long,
+    val animeTitle: String,
+    /** 弹弹play 分集 ID 列表（按顺序）。 */
+    val episodeIds: List<Long>,
+    val episodeTitles: List<String> = emptyList(),
+    /** Bangumi 第 i 集对应弹弹play 第 i + offset 集。 */
+    val offset: Int = 0,
+    val updatedAt: Long = 0,
 )

@@ -21,6 +21,7 @@ fun DanmakuSettingsList(
     onChange: (DanmakuConfig) -> Unit,
     modifier: Modifier = Modifier,
     showEnable: Boolean = true,
+    showChConvert: Boolean = true,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (showEnable) ToggleRow("显示弹幕", config.enabled, { onChange(config.copy(enabled = it)) })
@@ -65,11 +66,11 @@ fun DanmakuSettingsList(
         ToggleRow("顶部弹幕", config.showTop, { onChange(config.copy(showTop = it)) })
         ToggleRow("底部弹幕", config.showBottom, { onChange(config.copy(showBottom = it)) })
         ToggleRow("彩色弹幕", config.showColored, { onChange(config.copy(showColored = it)) }, hint = "关闭后全部显示为白色")
-        StepperRow(
+        if (showChConvert) StepperRow(
             "简繁转换", listOf("不转换", "转简体", "转繁体")[config.chConvert.coerceIn(0, 2)],
             onDecrease = { onChange(config.copy(chConvert = (config.chConvert + 2) % 3)) },
             onIncrease = { onChange(config.copy(chConvert = (config.chConvert + 1) % 3)) },
-            hint = "下次加载弹幕时生效",
+            hint = "切换后自动重新加载弹幕",
         )
     }
 }

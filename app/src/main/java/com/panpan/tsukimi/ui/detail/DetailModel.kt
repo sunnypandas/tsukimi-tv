@@ -2,6 +2,7 @@ package com.panpan.tsukimi.ui.detail
 
 import com.panpan.tsukimi.AppGraph
 import com.panpan.tsukimi.data.bangumi.BgmEpisode
+import com.panpan.tsukimi.data.bangumi.BgmRelated
 import com.panpan.tsukimi.data.bangumi.BgmSubject
 import com.panpan.tsukimi.data.bangumi.CollectionType
 import com.panpan.tsukimi.source.FinderState
@@ -20,12 +21,19 @@ class DetailModel(private val graph: AppGraph, val subjectId: Int) : ScreenModel
     val collection = MutableStateFlow<CollectionType?>(null)
     val watched = MutableStateFlow<Set<Int>>(emptySet())
     val finder = MutableStateFlow<StateFlow<FinderState>?>(null)
+    /** 前传、续集、剧场版等关联动画。 */
+    val related = MutableStateFlow<List<BgmRelated>>(emptyList())
     private var session: SourceSession? = null
 
     init {
         load()
         scope.launch {
             graph.networkBack.collect { if (error.value != null) load() }
+        }
+        scope.launch {
+            graph.bangumiUpdated.collect { id ->
+                if (id == subjectId) loadUserState()
+            }
         }
     }
 
@@ -38,6 +46,7 @@ class DetailModel(private val graph: AppGraph, val subjectId: Int) : ScreenModel
                 // 进入详情页立即开始找源（预热），用户按播放时多半已经找好了
                 session = graph.finder.session(SubjectRef(s.id, s.searchNames)).also { finder.value = it.state }
                 episodes.value = graph.bangumi.episodes(subjectId)
+                launch { runCatching { graph.bangumi.related(subjectId) }.onSuccess { related.value = it } }
                 loadUserState()
             } catch (e: Exception) {
                 error.value = "加载失败：${e.message}"
@@ -71,7 +80,11 @@ class DetailModel(private val graph: AppGraph, val subjectId: Int) : ScreenModel
         }
         scope.launch {
             runCatching { graph.bangumi.setCollection(subjectId, next) }
-                .onSuccess { collection.value = next; graph.toast("已标记为「${next.label}」") }
+                .onSuccess {
+                    collection.value = next
+                    graph.notifyBangumiUpdated(subjectId)
+                    graph.toast("已标记为「${next.label}」")
+                }
                 .onFailure { graph.toast("收藏失败：${it.message}") }
         }
     }

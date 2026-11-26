@@ -1,7 +1,12 @@
 package com.panpan.tsukimi.data.resolve
 
+import com.panpan.tsukimi.core.await
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -37,37 +42,54 @@ class StreamChecker(http: OkHttpClient) {
         data object Failed : Probe
     }
 
-    suspend fun check(stream: ResolvedStream): Verdict = withContext(Dispatchers.IO) {
-        val variants = buildList {
-            add("原样" to stream.headers)
-            val noRef = stream.headers.filterKeys { !it.equals("Referer", true) && !it.equals("Origin", true) }
-            if (noRef.size != stream.headers.size) add("去掉 Referer" to noRef)
-        }
-        var lastError: String? = null
-        var networkFailed = false
-        for ((note, headers) in variants) {
-            when (val p = probe(stream.url, headers)) {
-                is Probe.Media -> return@withContext Verdict.Ok(stream.copy(headers = headers, isHls = p.hls), note)
-                is Probe.NotMedia -> lastError = p.reason
-                is Probe.HttpError -> lastError = "HTTP ${p.code}"
-                Probe.Failed -> networkFailed = true
+    /**
+     * 探一口。原样请求头和"去掉 Referer"两种同时发出，整体最多等 [deadlineMs]：
+     * 校验只是把明显不能播的地址（网页、错误码）挡在外面，不能拖慢起播——
+     * 到点还没结论就按"判断不了"交给播放器（和 Kazumi 一样直接播），播放器出错会自动换源。
+     */
+    suspend fun check(stream: ResolvedStream, deadlineMs: Long = DEADLINE_MS): Verdict = withContext(Dispatchers.IO) {
+        val noRefHeaders = stream.headers.filterKeys { !it.equals("Referer", true) && !it.equals("Origin", true) }
+        coroutineScope {
+            val original = async { probe(stream.url, stream.headers) }
+            val noRef = if (noRefHeaders.size != stream.headers.size) async { probe(stream.url, noRefHeaders) } else null
+            try {
+                val started = System.currentTimeMillis()
+                // 优先用原样请求头：有的 CDN 播放列表不校验 Referer，分片却要校验
+                val o = withTimeoutOrNull(deadlineMs) { original.await() }
+                if (o is Probe.Media) return@coroutineScope Verdict.Ok(stream.copy(isHls = o.hls), "原样")
+                val remain = (deadlineMs - (System.currentTimeMillis() - started)).coerceAtLeast(0)
+                val n = noRef?.let { d -> if (d.isCompleted) d.await() else withTimeoutOrNull(remain) { d.await() } }
+                if (n is Probe.Media) return@coroutineScope Verdict.Ok(stream.copy(headers = noRefHeaders, isHls = n.hls), "去掉 Referer")
+                // 只有每种请求头都明确不行（网页/接口数据/错误码）才判定不能播
+                val definitive = listOfNotNull(o, n).takeIf { it.size == (if (noRef != null) 2 else 1) }
+                    ?.all { it is Probe.NotMedia || it is Probe.HttpError } == true
+                if (!definitive) return@coroutineScope Verdict.Unknown
+                when (val last = n ?: o) {
+                    is Probe.NotMedia -> Verdict.Bad(last.reason)
+                    is Probe.HttpError -> Verdict.Bad("HTTP ${last.code}")
+                    else -> Verdict.Unknown
+                }
+            } finally {
+                original.cancel()
+                noRef?.cancel()
             }
         }
-        if (lastError != null && !networkFailed) Verdict.Bad(lastError) else Verdict.Unknown
     }
 
-    private fun probe(url: String, headers: Map<String, String>): Probe = try {
+    private suspend fun probe(url: String, headers: Map<String, String>): Probe = try {
         val req = Request.Builder().url(url).apply {
             headers.forEach { (k, v) -> header(k, v) }
             header("Range", "bytes=0-4095")
         }.build()
-        client.newCall(req).execute().use { resp ->
+        client.newCall(req).await().use { resp ->
             if (!resp.isSuccessful) return Probe.HttpError(resp.code)
             val src = resp.body.source()
             src.request(4096)
             val bytes = src.buffer.readByteArray(minOf(src.buffer.size, 4096L))
             classify(bytes, resp.header("Content-Type").orEmpty())
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Probe.Failed
     }
@@ -89,5 +111,10 @@ class StreamChecker(http: OkHttpClient) {
             // 其他二进制（如 video/*、octet-stream）交给播放器
             else -> Probe.Media(hls = false)
         }
+    }
+
+    companion object {
+        /** 校验最多占用的时间；超过就不再等，直接交给播放器。 */
+        const val DEADLINE_MS = 2_500L
     }
 }

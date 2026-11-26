@@ -3,6 +3,7 @@ package com.panpan.tsukimi.source
 import android.util.Log
 import com.panpan.tsukimi.core.Episodes
 import com.panpan.tsukimi.core.Titles
+import com.panpan.tsukimi.data.resolve.CaptchaSolver
 import com.panpan.tsukimi.data.resolve.ResolvedStream
 import com.panpan.tsukimi.data.resolve.VideoSniffer
 import com.panpan.tsukimi.data.rule.KazumiRule
@@ -37,6 +38,8 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** 用于搜索与匹配的条目信息。 */
 data class SubjectRef(val id: Int, val names: List<String>) {
@@ -54,7 +57,7 @@ data class SourceCandidate(
     val key: String get() = rule.name
 }
 
-enum class RuleStatus { Searching, Found, NotFound, Failed }
+enum class RuleStatus { Searching, Found, NotFound, Failed, NeedsCaptcha }
 
 data class RuleProgress(
     val ruleName: String,
@@ -74,6 +77,8 @@ data class FinderState(
 ) {
     val finishedCount: Int get() = progress.values.count { it.status != RuleStatus.Searching }
     val foundCount: Int get() = ranked.size
+    /** 搜索时遇到图片验证码、等用户验证的规则。 */
+    val needsCaptcha: List<String> get() = progress.values.filter { it.status == RuleStatus.NeedsCaptcha }.map { it.ruleName }.sorted()
 }
 
 data class PlayableSource(
@@ -103,6 +108,7 @@ class SourceSession internal constructor(
     private val engine: RuleEngine,
     private val sniffer: VideoSniffer,
     private val local: LocalData,
+    private val captcha: CaptchaSolver,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow(FinderState())
@@ -110,18 +116,23 @@ class SourceSession internal constructor(
 
     private val roadJobs = ConcurrentHashMap<String, Deferred<List<RuleRoad>>>()
     private val streamCache = ConcurrentHashMap<String, ResolvedStream>()
+    private val searchedByKeyword = ConcurrentHashMap.newKeySet<String>()
+    private val activeSearches = AtomicInteger(0)
+    @Volatile
+    private var initialDispatched = false
     private val changes = Channel<Unit>(Channel.CONFLATED)
 
     @Volatile
     var current: PlayableSource? = null
         private set
 
-    private var started = false
+    private val started = AtomicBoolean(false)
 
     fun start() {
-        if (started) return
-        started = true
+        if (!started.compareAndSet(false, true)) return
         scope.launch {
+            rules.awaitLoaded()
+            local.awaitLoaded()
             var active = rules.activeRules()
             // 首次启动时规则可能还在同步：等同步结束再搜索
             if (active.isEmpty() && rules.syncing.value) {
@@ -138,12 +149,59 @@ class SourceSession internal constructor(
                 // 有记忆源时稍等片刻再全网搜索，把带宽留给记忆源
                 delay(1500)
             }
+            // 用户在别处完成了验证：重新搜索等待验证的规则（同时将 done 置回 false 避免过早判无源）
+            launch {
+                captcha.solved.collect { name ->
+                    if (_state.value.progress[name]?.status == RuleStatus.NeedsCaptcha) {
+                        rules.find(name)?.let { r -> launchTrackedSearch(r, force = true) }
+                    }
+                }
+            }
             val sem = Semaphore(SEARCH_PARALLEL)
-            val jobs = active.filter { it.name != memRule?.name }.map { rule ->
-                launch { sem.withPermit { searchRule(rule) } }
+            val toSearch = active.filter { it.name != memRule?.name }
+            activeSearches.addAndGet(toSearch.size)
+            initialDispatched = true
+            if (activeSearches.get() == 0) {
+                _state.update { it.copy(done = true) }
+                changes.trySend(Unit)
+            }
+            val jobs = toSearch.map { rule ->
+                launch {
+                    try {
+                        sem.withPermit {
+                            searchedByKeyword.add(rule.name)
+                            searchRule(rule)
+                        }
+                    } finally {
+                        onSearchFinished()
+                    }
+                }
             }
             jobs.forEach { it.join() }
+        }
+    }
+
+    internal fun launchTrackedSearch(rule: KazumiRule, force: Boolean = false) {
+        if (!force && !searchedByKeyword.add(rule.name)) return
+        searchedByKeyword.add(rule.name)
+        activeSearches.incrementAndGet()
+        _state.update { it.copy(done = false) }
+        changes.trySend(Unit)
+        scope.launch {
+            try {
+                searchRule(rule)
+            } finally {
+                onSearchFinished()
+            }
+        }
+    }
+
+    private fun onSearchFinished() {
+        if (activeSearches.decrementAndGet() <= 0 && initialDispatched) {
+            activeSearches.set(0)
             _state.update { it.copy(done = true) }
+            changes.trySend(Unit)
+        } else {
             changes.trySend(Unit)
         }
     }
@@ -152,8 +210,12 @@ class SourceSession internal constructor(
 
     private fun health(name: String): RuleHealth = local.ruleHealth.value[name] ?: RuleHealth()
 
-    private fun score(c: SourceCandidate): Double =
-        if (c.remembered) 10.0 else c.match * 0.55 + health(c.key).successRate * 0.30 + health(c.key).speedScore * 0.15
+    private fun score(c: SourceCandidate): Double {
+        if (c.remembered) return 10.0
+        val h = health(c.key)
+        val base = c.match * 0.55 + h.successRate * 0.30 + h.speedScore * 0.15
+        return if (h.probeFailedRecently) base - 0.25 else base
+    }
 
     private fun put(p: RuleProgress) {
         _state.update { s ->
@@ -178,7 +240,7 @@ class SourceSession internal constructor(
         var best: Pair<com.panpan.tsukimi.data.rule.SearchItem, Double>? = null
         for (kw in keywords) {
             try {
-                val items = withTimeout(SEARCH_TIMEOUT_MS) { engine.search(rule, kw) }
+                val items = searchOnce(rule, kw)
                 val top = items.map { it to Titles.matchScore(subject.names, it.name) }.maxByOrNull { it.second }
                 if (top != null && top.second > (best?.second ?: 0.0)) best = top
                 if ((best?.second ?: 0.0) >= GOOD_MATCH) break
@@ -191,6 +253,12 @@ class SourceSession internal constructor(
                 throw e
             } catch (e: RuleException.NoResult) {
                 if (lastError == null) lastError = "没有搜索结果"
+            } catch (e: RuleException.Captcha) {
+                // 图片验证码要用户输入：登记下来，等验证后自动重搜，不计入失败
+                captcha.report(rule.name, e.url)
+                put(RuleProgress(rule.name, RuleStatus.NeedsCaptcha, null, "需要验证码", System.currentTimeMillis() - t0))
+                Log.d(TAG, "[${rule.name}] 需要验证码：${e.url}")
+                return
             } catch (e: Exception) {
                 lastError = e.message ?: e.javaClass.simpleName
                 break
@@ -210,6 +278,16 @@ class SourceSession internal constructor(
         put(RuleProgress(rule.name, if (failed) RuleStatus.Failed else RuleStatus.NotFound, null, lastError.orEmpty(), System.currentTimeMillis() - t0))
         if (failed) local.recordHealth(rule.name, search = true, ok = false, error = lastError.orEmpty())
     }
+
+    /** 搜索一次；遇到能自动通过的验证（按钮/脚本）就先验证再搜一次。 */
+    private suspend fun searchOnce(rule: KazumiRule, keyword: String): List<com.panpan.tsukimi.data.rule.SearchItem> =
+        try {
+            withTimeout(SEARCH_TIMEOUT_MS) { engine.search(rule, keyword) }
+        } catch (e: RuleException.Captcha) {
+            val cfg = rule.antiCrawlerConfig
+            if (cfg == null || cfg.needsUser || !captcha.solveAuto(rule, e.url)) throw e
+            withTimeout(SEARCH_TIMEOUT_MS) { engine.search(rule, keyword) }
+        }
 
     private fun prefetchRoads(c: SourceCandidate) {
         roadJobs.computeIfAbsent(c.key) {
@@ -331,8 +409,15 @@ class SourceSession internal constructor(
             Log.w(TAG, "[${c.key}] 解析失败 ${System.currentTimeMillis() - t0}ms: ${e.message ?: e.javaClass.simpleName}")
             noteFailure(c.key, e.message ?: e.javaClass.simpleName)
             local.recordHealth(c.key, search = false, ok = false, error = e.message.orEmpty())
+            if (c.remembered) fallbackFromBrokenMemory(c.rule)
             throw e
         }
+    }
+
+    private suspend fun fallbackFromBrokenMemory(rule: KazumiRule) {
+        local.sourceMemory.update { it - subject.id }
+        roadJobs.remove(rule.name)
+        launchTrackedSearch(rule, force = false)
     }
 
     /** 调试用：解析某个候选源（不改变当前源、不记失败）。 */
@@ -356,7 +441,9 @@ class SourceSession internal constructor(
         streamCache.remove(ps.episode.url)
         local.recordHealth(ps.candidate.key, search = false, ok = false, error = reason)
         val mem = local.sourceMemory.value[subject.id]
-        if (mem?.ruleName == ps.candidate.key) local.sourceMemory.update { it - subject.id }
+        if (mem?.ruleName == ps.candidate.key) {
+            fallbackFromBrokenMemory(ps.candidate.rule)
+        }
     }
 
     /** 预解析下一集（播到 70% 时调用），只用当前片源。 */
@@ -403,6 +490,7 @@ class SourceFinder(
     private val engine: RuleEngine,
     private val sniffer: VideoSniffer,
     private val local: LocalData,
+    private val captcha: CaptchaSolver,
 ) {
     private val sessions = object : LinkedHashMap<Int, SourceSession>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, SourceSession>): Boolean {
@@ -416,7 +504,7 @@ class SourceFinder(
 
     @Synchronized
     fun session(subject: SubjectRef): SourceSession =
-        sessions.getOrPut(subject.id) { SourceSession(subject, rules, engine, sniffer, local) }.also { it.start() }
+        sessions.getOrPut(subject.id) { SourceSession(subject, rules, engine, sniffer, local, captcha) }.also { it.start() }
 
     /** 规则变化后丢弃会话，下次重新搜索。 */
     @Synchronized

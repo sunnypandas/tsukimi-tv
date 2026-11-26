@@ -10,12 +10,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import com.panpan.tsukimi.server.DebugHooks
+import com.panpan.tsukimi.ui.components.CaptchaDialog
 import com.panpan.tsukimi.ui.components.MessageHost
 import com.panpan.tsukimi.ui.detail.DetailScreen
 import com.panpan.tsukimi.ui.home.HomeScreen
@@ -35,20 +43,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         graph.start()
-        if (BuildConfig.DEBUG) com.panpan.tsukimi.server.DebugBridge.attach(this)
         setContent { AppRoot(graph) }
-        if (BuildConfig.DEBUG) com.panpan.tsukimi.server.DebugDpad.install(this)
+        DebugHooks.attach(this)
     }
 
     override fun onDestroy() {
-        if (BuildConfig.DEBUG) com.panpan.tsukimi.server.DebugBridge.detach(this)
+        DebugHooks.detach(this)
         super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
-        // 网络切换后局域网地址可能变化
+        // 网络切换后局域网地址可能变化；若刚授予安装未知应用权限则自动继续安装
         graph.console.refreshAddress()
+        graph.resumePendingInstall()
     }
 }
 
@@ -57,6 +65,7 @@ fun AppRoot(graph: AppGraph) {
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
     val nav = remember { Navigator() }
     val holder = rememberSaveableStateHolder()
+    SideEffect { nav.onEntryRemoved = { holder.removeState(it) } }
 
     TsukimiTheme(settings.uiScale) {
         CompositionLocalProvider(LocalGraph provides graph, LocalNavigator provides nav) {
@@ -65,11 +74,22 @@ fun AppRoot(graph: AppGraph) {
             LaunchedEffect(Unit) {
                 graph.pendingSearch.collect { if (it != null) nav.popToRoot() }
             }
-            Box(Modifier.fillMaxSize().background(Palette.Bg)) {
+            Box(
+                Modifier.fillMaxSize().background(Palette.Bg).onPreviewKeyEvent { e ->
+                    // 遥控器的搜索键：回到首页搜索并直接开始语音输入
+                    if (e.key != Key.Search) return@onPreviewKeyEvent false
+                    if (e.type == KeyEventType.KeyDown && nav.top.route !is Route.Player) {
+                        nav.popToRoot()
+                        graph.openSearch.value = true
+                        graph.pendingVoice.value = true
+                    }
+                    true
+                },
+            ) {
                 val entry = nav.top
-                key(entry) {
+                key(entry.id) {
                     CompositionLocalProvider(LocalNavEntry provides entry) {
-                        holder.SaveableStateProvider(System.identityHashCode(entry)) {
+                        holder.SaveableStateProvider(entry.id) {
                             when (val r = entry.route) {
                                 Route.Home -> HomeScreen()
                                 is Route.Detail -> DetailScreen(r.subjectId)
@@ -79,6 +99,7 @@ fun AppRoot(graph: AppGraph) {
                         }
                     }
                 }
+                CaptchaDialog()
                 MessageHost()
             }
         }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 待安装的新版本安装包 -->
+    <cache-path name="updates" path="updates/" />
+    <!-- 导出的日志 -->
+    <cache-path name="logs" path="logs/" />
+</paths>

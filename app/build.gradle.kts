@@ -22,8 +22,8 @@ android {
         applicationId = "com.panpan.tsukimi"
         minSdk = 24
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 4
+        versionName = "0.3.0"
 
         buildConfigField("String", "DANDAN_APP_ID", quoted("dandanplay.appId"))
         buildConfigField("String", "DANDAN_APP_SECRET", quoted("dandanplay.appSecret"))
@@ -34,6 +34,18 @@ android {
         buildConfig = true
     }
 
+    signingConfigs {
+        val storePath = localProps.getProperty("signing.storeFile")?.takeIf { it.isNotBlank() }
+        if (storePath != null && rootProject.file(storePath).exists()) {
+            create("customRelease") {
+                storeFile = rootProject.file(storePath)
+                storePassword = localProps.getProperty("signing.storePassword") ?: ""
+                keyAlias = localProps.getProperty("signing.keyAlias") ?: ""
+                keyPassword = localProps.getProperty("signing.keyPassword") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
@@ -42,8 +54,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // 自用：直接用 debug 签名，方便 adb install 覆盖
-            signingConfig = signingConfigs.getByName("debug")
+            // 优先使用 local.properties 配置的专属签名（跨机器/CI 覆盖安装不失效），未配置时回退 debug 签名
+            signingConfig = signingConfigs.findByName("customRelease") ?: signingConfigs.getByName("debug")
         }
     }
 
@@ -63,6 +75,14 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // 焦点回归测试（Robolectric + Compose UI Test）需要应用资源
+        unitTests.isIncludeAndroidResources = true
+    }
+}
+
+java {
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(21))
     }
 }
 
@@ -101,4 +121,7 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.compose.ui.test.junit4)
+    debugImplementation(libs.compose.ui.test.manifest)
 }

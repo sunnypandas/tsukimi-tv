@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.panpan.tsukimi.BuildConfig
 import com.panpan.tsukimi.core.AppJson
+import com.panpan.tsukimi.data.store.DanmakuProvider
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,17 +15,30 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import okio.ByteString.Companion.toByteString
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import kotlin.random.Random
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 /** 手机控制台发来的指令。 */
 sealed interface ConsoleEvent {
     data class BangumiToken(val token: String) : ConsoleEvent
     data class Dandan(val appId: String, val appSecret: String) : ConsoleEvent
+    data class DanmuApi(val url: String, val token: String) : ConsoleEvent
+    data class SetDanmakuProvider(val provider: DanmakuProvider) : ConsoleEvent
     data class Search(val keyword: String) : ConsoleEvent
     data class RuleRepo(val url: String) : ConsoleEvent
     data class RuleJson(val json: String) : ConsoleEvent
+    /** 验证码：提交输入 / 开始验证某个站点。 */
+    data class Captcha(val code: String) : ConsoleEvent
+    data class CaptchaStart(val rule: String) : ConsoleEvent
+    /** 遥控：toggle / seek（相对毫秒）/ seekTo（绝对毫秒）/ next / prev / danmaku / skipIntro。 */
+    data class Player(val cmd: String, val value: Long) : ConsoleEvent
+    data class WebDav(val url: String, val user: String, val password: String) : ConsoleEvent
+    data class WebDavAction(val action: String) : ConsoleEvent
+    data class UpdateUrl(val url: String) : ConsoleEvent
+    data class InstallApk(val file: java.io.File) : ConsoleEvent
 }
 
 /**
@@ -32,8 +46,13 @@ sealed interface ConsoleEvent {
  * 访问需要携带随机口令 k，避免同一局域网内的其他设备误操作。
  */
 class RemoteConsole(private val context: Context) {
-    private val pin: String = (100000 + Random.nextInt(900000)).toString()
+    private val pin: String = generateToken()
     private var server: Server? = null
+
+    internal fun verifyToken(candidate: String?): Boolean {
+        if (candidate.isNullOrEmpty()) return false
+        return MessageDigest.isEqual(candidate.toByteArray(Charsets.UTF_8), pin.toByteArray(Charsets.UTF_8))
+    }
 
     private val _events = MutableSharedFlow<ConsoleEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<ConsoleEvent> = _events.asSharedFlow()
@@ -42,8 +61,11 @@ class RemoteConsole(private val context: Context) {
     /** 带口令的完整地址，用于生成二维码；null 表示未启动或没有局域网。 */
     val address: StateFlow<String?> = _address.asStateFlow()
 
-    /** 网页上显示的状态行，由应用层提供。 */
-    var statusProvider: () -> Map<String, String> = { emptyMap() }
+    /** 网页轮询的状态（状态行、正在播放、验证码等），由应用层提供。 */
+    var stateProvider: () -> JsonObject = { JsonObject(emptyMap()) }
+
+    /** 诊断日志全文。 */
+    var logsProvider: () -> String = { "" }
 
     fun start() {
         if (server != null) {
@@ -56,7 +78,7 @@ class RemoteConsole(private val context: Context) {
                 s.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
                 server = s
                 refreshAddress()
-                Log.i(TAG, "控制台已启动: ${_address.value}")
+                Log.i(TAG, "控制台已启动: ${_address.value?.substringBefore('?')}")
                 return
             } catch (e: Exception) {
                 Log.w(TAG, "端口 $port 不可用: ${e.message}")
@@ -89,18 +111,23 @@ class RemoteConsole(private val context: Context) {
     private inner class Server(port: Int) : NanoHTTPD(port) {
         override fun serve(session: IHTTPSession): Response {
             val k = session.parameters["k"]?.firstOrNull() ?: session.headers["x-k"]
-            if (k != pin) return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "请扫描电视上的二维码访问")
+            if (!verifyToken(k)) return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "请扫描电视上的二维码访问")
             return when {
                 session.method == Method.GET && session.uri == "/" -> {
                     val html = context.assets.open("console.html").bufferedReader().use { it.readText() }
                     newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
                 }
-                session.method == Method.GET && session.uri == "/api/status" -> {
-                    val obj = JsonObject(statusProvider().mapValues { JsonPrimitive(it.value) })
-                    json(obj.toString())
+                session.method == Method.GET && session.uri == "/api/status" -> json(runCatching { stateProvider() }.getOrDefault(JsonObject(emptyMap())).toString())
+                session.method == Method.GET && session.uri == "/api/logs" -> {
+                    val text = runCatching { logsProvider() }.getOrElse { "导出失败：${it.message}" }
+                    newFixedLengthResponse(Response.Status.OK, "text/plain; charset=utf-8", text).apply {
+                        addHeader("Content-Disposition", "attachment; filename=\"tsukimi-log.txt\"")
+                    }
                 }
+                session.method == Method.POST && session.uri == "/api/upload-apk" -> handleUpload(session)
                 session.method == Method.POST && session.uri.startsWith("/api/") -> handlePost(session)
-                BuildConfig.DEBUG && session.uri.startsWith("/debug") -> handleDebug(session)
+                BuildConfig.DEBUG && session.uri.startsWith("/debug") ->
+                    DebugHooks.serve(context, session) ?: newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
                 else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
             }
         }
@@ -115,45 +142,46 @@ class RemoteConsole(private val context: Context) {
             val event = when (session.uri) {
                 "/api/bangumi-token" -> s("token").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.BangumiToken(it) }
                 "/api/dandan" -> if (s("appId").isNotEmpty() && s("appSecret").isNotEmpty()) ConsoleEvent.Dandan(s("appId"), s("appSecret")) else null
+                "/api/danmu-api" -> (obj["url"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                    ?.let { ConsoleEvent.DanmuApi(it, s("token")) }
+                "/api/danmaku-provider" -> DanmakuProvider.entries.firstOrNull { it.name == s("provider") }
+                    ?.let { ConsoleEvent.SetDanmakuProvider(it) }
                 "/api/search" -> s("keyword").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.Search(it) }
                 "/api/rule-repo" -> ConsoleEvent.RuleRepo(s("url"))
                 "/api/rule-json" -> s("json").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.RuleJson(it) }
+                "/api/captcha" -> s("code").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.Captcha(it) }
+                "/api/captcha-start" -> s("rule").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.CaptchaStart(it) }
+                "/api/player" -> s("cmd").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.Player(it, s("value").toDoubleOrNull()?.toLong() ?: 0L) }
+                "/api/webdav" -> ConsoleEvent.WebDav(s("url"), s("user"), (obj["password"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+                "/api/webdav-action" -> s("action").takeIf { it.isNotEmpty() }?.let { ConsoleEvent.WebDavAction(it) }
+                "/api/update-url" -> ConsoleEvent.UpdateUrl(s("url"))
                 else -> null
             } ?: return json("""{"ok":false,"msg":"内容为空"}""")
             _events.tryEmit(event)
-            return json("""{"ok":true,"msg":"已发送到电视"}""")
+            val msg = if (event is ConsoleEvent.Player) "ok" else "已发送到电视"
+            return json("""{"ok":true,"msg":"$msg"}""")
         }
 
-        /** 调试通道（仅 debug 包）：/debug 页面、截屏、按键、日志。 */
-        private fun handleDebug(session: IHTTPSession): Response {
-            fun p(key: String) = session.parameters[key]?.firstOrNull()
-            return when (session.uri) {
-                "/debug" -> {
-                    val html = context.assets.open("debug.html").bufferedReader().use { it.readText() }
-                    newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", html)
+        /** 手机上传新版本安装包：校验包名后交给电视确认安装。 */
+        private fun handleUpload(session: IHTTPSession): Response {
+            val files = HashMap<String, String>()
+            return try {
+                session.parseBody(files)
+                val tmp = files["apk"]?.let { java.io.File(it) } ?: return json("""{"ok":false,"msg":"没有收到文件"}""")
+                val target = java.io.File(com.panpan.tsukimi.core.Updater.updatesDir(context), "upload.apk")
+                tmp.copyTo(target, overwrite = true)
+                runCatching { tmp.delete() }
+                val version = com.panpan.tsukimi.core.Updater.inspect(context, target).getOrElse {
+                    target.delete()
+                    return json(JsonObject(mapOf("ok" to JsonPrimitive(false), "msg" to JsonPrimitive(it.message ?: "安装包无效"))).toString())
                 }
-                "/debug/screen.jpg" -> image(DebugBridge.screenshot(p("max")?.toIntOrNull() ?: 1280))
-                "/debug/do" -> {
-                    p("tap")?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }?.takeIf { it.size == 2 }
-                        ?.let { DebugBridge.tap(it[0], it[1]) }
-                    p("text")?.let { DebugBridge.text(it) }
-                    p("long")?.split(":")?.let { DebugBridge.longPress(it[0], it.getOrNull(1)?.toLongOrNull() ?: 1000) }
-                    p("keys")?.let { DebugBridge.keys(it.split(","), p("gap")?.toLongOrNull() ?: 180) }
-                    Thread.sleep((p("wait")?.toLongOrNull() ?: 600).coerceIn(0, 30_000))
-                    if (p("img") == "0") newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "ok")
-                    else image(DebugBridge.screenshot(p("max")?.toIntOrNull() ?: 1280))
-                }
-                "/debug/logcat" -> newFixedLengthResponse(
-                    Response.Status.OK, "text/plain; charset=utf-8",
-                    DebugBridge.logcat(p("n")?.toIntOrNull() ?: 300, p("grep")),
-                )
-                else -> newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "not found")
-            }.apply { addHeader("Cache-Control", "no-store") }
+                _events.tryEmit(ConsoleEvent.InstallApk(target))
+                json(JsonObject(mapOf("ok" to JsonPrimitive(true), "msg" to JsonPrimitive("已收到 $version，请在电视上确认安装"))).toString())
+            } catch (e: Exception) {
+                Log.w(TAG, "上传失败", e)
+                json(JsonObject(mapOf("ok" to JsonPrimitive(false), "msg" to JsonPrimitive("上传失败：${e.message}"))).toString())
+            }
         }
-
-        private fun image(bytes: ByteArray?): Response =
-            if (bytes == null) newFixedLengthResponse(Response.Status.SERVICE_UNAVAILABLE, MIME_PLAINTEXT, "no activity")
-            else newFixedLengthResponse(Response.Status.OK, "image/jpeg", bytes.inputStream(), bytes.size.toLong())
 
         private fun json(text: String) = newFixedLengthResponse(Response.Status.OK, "application/json; charset=utf-8", text)
     }
@@ -161,5 +189,8 @@ class RemoteConsole(private val context: Context) {
     companion object {
         private const val TAG = "RemoteConsole"
         private val PORTS = listOf(9978, 9979, 9980, 9981)
+
+        internal fun generateToken(): String =
+            ByteArray(16).also { SecureRandom().nextBytes(it) }.toByteString().base64Url().trimEnd('=')
     }
 }

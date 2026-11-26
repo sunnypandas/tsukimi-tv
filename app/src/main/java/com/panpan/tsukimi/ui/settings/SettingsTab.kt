@@ -21,6 +21,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.panpan.tsukimi.BuildConfig
 import com.panpan.tsukimi.data.store.AppSettings
+import com.panpan.tsukimi.data.store.DanmakuProvider
 import com.panpan.tsukimi.ui.components.ActionRow
 import com.panpan.tsukimi.ui.components.ConsoleQr
 import com.panpan.tsukimi.ui.components.StepperRow
@@ -46,6 +47,8 @@ fun SettingsTab() {
     val s by graph.settings.settings.collectAsStateWithLifecycle()
     val rules by graph.rules.rules.collectAsStateWithLifecycle()
     val syncing by graph.rules.syncing.collectAsStateWithLifecycle()
+    val davStatus by graph.webdav.status.collectAsStateWithLifecycle()
+    val updateStatus by graph.updateStatus.collectAsStateWithLifecycle()
     fun update(f: (AppSettings) -> AppSettings) = scope.launch { graph.settings.update(f) }
 
     Row(Modifier.fillMaxSize()) {
@@ -86,9 +89,29 @@ fun SettingsTab() {
             }
             item { ToggleRow("同步进度到 Bangumi", s.syncProgressToBangumi, { v -> update { it.copy(syncProgressToBangumi = v) } }, hint = "看完 85% 时把这一集标记为看过") }
 
+            item { Header("弹幕服务") }
+            DanmakuProvider.entries.forEach { provider ->
+                item(key = provider.name) {
+                    val direct = provider == DanmakuProvider.DANDANPLAY
+                    val configured = if (direct) graph.dandan.configured else graph.danmuApi.configured
+                    val state = if (configured) "已配置" else "未配置"
+                    ActionRow(
+                        provider.displayName,
+                        if (s.danmakuProvider == provider) "使用中 · $state" else state,
+                        onClick = {
+                            update { it.copy(danmakuProvider = provider) }
+                            if (!configured) graph.console.refreshAddress()
+                        },
+                        hint = if (direct) "扫码在手机控制台填写 AppId 和 AppSecret" else "扫码在手机控制台填写 API 地址和可选 Token",
+                    )
+                }
+            }
             item { Header("弹幕（默认设置）") }
             item {
-                DanmakuSettingsList(s.danmaku, { d -> update { it.copy(danmaku = d) } })
+                DanmakuSettingsList(
+                    s.danmaku, { d -> update { it.copy(danmaku = d) } },
+                    showChConvert = s.danmakuProvider == DanmakuProvider.DANDANPLAY,
+                )
             }
 
             item { Header("片源") }
@@ -116,20 +139,57 @@ fun SettingsTab() {
                     ActionRow("Bangumi", "未登录", onClick = { graph.console.refreshAddress() }, hint = "用手机扫右侧二维码登录")
                 }
             }
-            item {
-                ActionRow(
-                    "弹弹play 弹幕", if (graph.dandan.configured) "已配置" else "未配置",
-                    onClick = { graph.console.refreshAddress() },
-                    hint = "AppId/AppSecret 可在手机控制台填写",
-                )
+            item { Header("备份与同步（WebDAV）") }
+            if (s.webdavUrl.isBlank()) {
+                item {
+                    ActionRow(
+                        "WebDAV", "未设置", onClick = { graph.console.refreshAddress() },
+                        hint = "在手机控制台填写地址和账号；多台电视填同一个就能互相接着看",
+                    )
+                }
+            } else {
+                item {
+                    val last = if (s.lastWebdavSyncAt > 0) SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(s.lastWebdavSyncAt)) else "从未"
+                    ActionRow(
+                        "立即同步", "上次：$last",
+                        onClick = { scope.launch { graph.webdav.sync() } },
+                        hint = davStatus.ifBlank { s.webdavUrl },
+                    )
+                }
+                item {
+                    ToggleRow(
+                        "自动同步", s.webdavAutoSync, { v -> update { it.copy(webdavAutoSync = v) } },
+                        hint = "启动时拉取、退出播放时上传观看记录",
+                    )
+                }
+                item {
+                    ActionRow(
+                        "从备份恢复设置", "", onClick = { scope.launch { graph.webdav.restore().onSuccess { graph.toast(it) }.onFailure { graph.toast("恢复失败：${it.message}") } } },
+                        hint = "界面、播放、弹幕设置以备份为准；观看记录合并",
+                    )
+                }
             }
+
             item { Header("关于") }
             item { ActionRow("月见 Tsukimi TV", "v${BuildConfig.VERSION_NAME}", onClick = {}, hint = "片源规则来自 KazumiRules · 番剧数据来自 Bangumi · 弹幕来自弹弹play") }
+            item {
+                ActionRow(
+                    "检查更新", if (s.updateUrl.isBlank()) "未设置更新地址" else "",
+                    onClick = { graph.checkUpdate(install = true) },
+                    hint = updateStatus.ifBlank { "也可以在手机控制台直接上传新版本安装包" },
+                )
+            }
+            item {
+                ActionRow(
+                    "诊断日志", "手机控制台下载", onClick = { graph.console.refreshAddress() },
+                    hint = "播放不了或闪退时，扫码打开手机控制台，在最下面下载日志",
+                )
+            }
         }
         Box(Modifier.padding(end = Dimens.SafeH, top = 24.dp).widthIn(max = 300.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("手机控制台", style = MaterialTheme.typography.titleLarge)
-                Text("登录 Bangumi、填写弹幕凭证、输入搜索词、添加规则，都可以在手机上完成。", style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim)
+                Text("登录 Bangumi、填写弹幕凭证和 WebDAV、输入搜索词和验证码、遥控播放、上传新版本，都可以在手机上完成。", style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim)
                 ConsoleQr("扫码打开", size = 200.dp)
             }
         }

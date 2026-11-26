@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -34,8 +35,10 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.focusGroup
@@ -103,7 +106,16 @@ fun HomeScreen() {
             if (kw != null) {
                 graph.pendingSearch.value = null
                 tab = 3
-                model.search(kw)
+                model.searchByTitle(kw)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        graph.openSearch.collect { open ->
+            if (open) {
+                graph.openSearch.value = false
+                tab = 3
             }
         }
     }
@@ -181,7 +193,7 @@ fun HomeScreen() {
     }
 }
 
-private fun BgmSlimSubject.toPoster(prefix: String, subtitle: String = ""): PosterItem = PosterItem(
+internal fun BgmSlimSubject.toPoster(prefix: String, subtitle: String = ""): PosterItem = PosterItem(
     key = "$prefix-$id",
     title = displayName,
     image = images?.poster,
@@ -262,9 +274,20 @@ private fun PosterGrid(
     items: List<PosterItem>,
     onClick: (PosterItem) -> Unit,
     modifier: Modifier = Modifier,
+    onReachEnd: (() -> Unit)? = null,
 ) {
+    val gridState = rememberLazyGridState()
+    val latestReachEnd by rememberUpdatedState(onReachEnd)
+    if (onReachEnd != null) {
+        LaunchedEffect(gridState, items.size) {
+            if (items.isEmpty()) return@LaunchedEffect
+            snapshotFlow { (gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0) >= items.size - 8 }
+                .collect { nearEnd -> if (nearEnd) latestReachEnd?.invoke() }
+        }
+    }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(Dimens.PosterW + 8.dp),
+        state = gridState,
         modifier = modifier.fillMaxSize().focusRestorer().trapHorizontalExit(),
         contentPadding = PaddingValues(start = Dimens.SafeH, end = Dimens.SafeH, top = 12.dp, bottom = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(Dimens.Gap),
@@ -363,101 +386,7 @@ private fun CollectionTab(model: HomeModel) {
                     }
                 },
                 onClick = { nav.push(Route.Detail(it.key.removePrefix("c-").toInt())) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun SearchTab(model: HomeModel) {
-    val nav = LocalNavigator.current
-    val results by model.searchResults.collectAsStateWithLifecycle()
-    val searching by model.searching.collectAsStateWithLifecycle()
-    var fieldFocused by remember { mutableStateOf(false) }
-    // 遥控器上：焦点经过输入框时只读（不建立输入连接，系统不会自动弹键盘），按确认键才进入编辑
-    var editing by remember { mutableStateOf(false) }
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focusManager = LocalFocusManager.current
-    val inputMode = LocalInputModeManager.current
-    val fieldFocus = remember { FocusRequester() }
-    LaunchedEffect(editing) {
-        if (editing) {
-            withFrameNanos { }
-            keyboard?.show()
-        }
-    }
-    Column(Modifier.fillMaxSize()) {
-        // 从标签栏按下时先落到输入框（而不是正下方的「搜索」按钮）
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = Dimens.SafeH, vertical = 8.dp).focusRestorer(fieldFocus).focusGroup(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
-        ) {
-            // 文本框不包在可点击卡片里，确认键直接弹出输入法；移动焦点经过时不自动弹出
-            Box(
-                Modifier.weight(1f)
-                    .background(Palette.Surface, RoundedCornerShape(14.dp))
-                    .border(if (fieldFocused) 3.dp else 1.dp, if (fieldFocused) Palette.Moon else Palette.Line, RoundedCornerShape(14.dp)),
-            ) {
-                BasicTextField(
-                    value = model.query,
-                    onValueChange = { model.query = it },
-                    readOnly = !editing,
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.titleLarge.copy(color = Palette.Text),
-                    cursorBrush = SolidColor(Palette.Moon),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, showKeyboardOnFocus = false),
-                    keyboardActions = KeyboardActions(onSearch = { keyboard?.hide(); editing = false; model.search() }),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)
-                        .onFocusChanged {
-                            fieldFocused = it.isFocused
-                            // 手机触屏点进来直接编辑；离开输入框就退出编辑
-                            editing = it.isFocused && (editing || inputMode.inputMode == InputMode.Touch)
-                        }
-                        .onPreviewKeyEvent { e ->
-                            val confirm = e.key == Key.DirectionCenter || e.key == Key.Enter || e.key == Key.NumPadEnter
-                            when {
-                                confirm && e.type == KeyEventType.KeyDown -> {
-                                    if (editing) keyboard?.show() else editing = true
-                                    true
-                                }
-                                confirm -> true
-                                // 方向键：单行输入框里上下没有编辑含义，直接移走焦点；不在编辑时左右也移走焦点。
-                                // 否则文本框会把方向键当成移动光标吞掉（键盘型遥控器、空鼠上尤其明显），焦点出不去。
-                                else -> {
-                                    val dir = when (e.key) {
-                                        Key.DirectionUp -> FocusDirection.Up
-                                        Key.DirectionDown -> FocusDirection.Down
-                                        Key.DirectionLeft -> if (editing) null else FocusDirection.Left
-                                        Key.DirectionRight -> if (editing) null else FocusDirection.Right
-                                        else -> null
-                                    }
-                                    when {
-                                        dir == null -> false
-                                        e.type == KeyEventType.KeyDown -> { focusManager.moveFocus(dir); true }
-                                        else -> true
-                                    }
-                                }
-                            }
-                        }
-                        .focusMemory("search/field")
-                        .focusRequester(fieldFocus),
-                    decorationBox = { inner ->
-                        if (model.query.isEmpty()) Text("按确认键输入番剧名…", style = MaterialTheme.typography.titleLarge, color = Palette.TextDim)
-                        inner()
-                    },
-                )
-            }
-            PillButton(if (searching) "搜索中…" else "搜索", onClick = { model.search() }, primary = true)
-            ConsoleQr("用手机输入", size = 96.dp)
-        }
-        val list = results
-        when {
-            list == null -> CenterMessage("输入关键词搜索 Bangumi 上的番剧", sub = "也可以用手机扫码，在手机上打字")
-            list.isEmpty() && !searching -> CenterMessage("没有找到「${model.query}」")
-            else -> PosterGrid(
-                list.orEmpty().map { it.toPoster("q", it.date?.take(7).orEmpty()) },
-                onClick = { nav.push(Route.Detail(it.key.removePrefix("q-").toInt())) },
+                onReachEnd = { model.loadMoreCollection(type) },
             )
         }
     }

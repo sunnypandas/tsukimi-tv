@@ -44,11 +44,14 @@ fun RulesScreen() {
     val syncing by graph.rules.syncing.collectAsStateWithLifecycle()
     val health by graph.local.ruleHealth.state.collectAsStateWithLifecycle()
     val settings by graph.settings.settings.collectAsStateWithLifecycle()
+    val probe by graph.prober.progress.collectAsStateWithLifecycle()
+    val pendingCaptcha by graph.captcha.pending.collectAsStateWithLifecycle()
     val first = remember { FocusRequester() }
     LaunchedEffect(Unit) { first.tryFocus() }
 
     val sorted = remember(rules, health) {
-        rules.sortedWith(compareByDescending<InstalledRule> { it.state.enabled && !it.rule.needsCaptcha }
+        rules.sortedWith(compareByDescending<InstalledRule> { it.state.enabled }
+            .thenByDescending { health[it.rule.name]?.probeOk != false }
             .thenByDescending { (health[it.rule.name] ?: RuleHealth()).successRate })
     }
 
@@ -60,7 +63,7 @@ fun RulesScreen() {
         item {
             Text("片源规则", style = MaterialTheme.typography.headlineMedium)
             Text(
-                "确认键启用/停用。排序时会参考成功率与解析速度，失效的源会自动沉底。",
+                "确认键启用/停用。排序时会参考成功率、解析速度和每天的体检结果，失效的源会自动沉底。",
                 style = MaterialTheme.typography.bodyMedium, color = Palette.TextDim,
                 modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
             )
@@ -71,6 +74,10 @@ fun RulesScreen() {
                     if (syncing) "同步中…" else "同步/更新规则", primary = true,
                     onClick = { scope.launch { graph.syncRules() } },
                     modifier = Modifier.focusRequester(first),
+                )
+                PillButton(
+                    if (probe.running) "体检中 ${probe.done}/${probe.total} · ${probe.current}" else "立即体检",
+                    onClick = { if (!probe.running) graph.probeNow() },
                 )
                 if (settings.ruleRepoUrl.isNotBlank()) {
                     PillButton("改回官方仓库", onClick = {
@@ -95,45 +102,81 @@ fun RulesScreen() {
         if (rules.isEmpty()) item {
             Text("还没有规则。按上方按钮从仓库同步。", color = Palette.TextDim, style = MaterialTheme.typography.titleMedium)
         }
+        item {
+            Text(
+                "体检：空闲时每天用《葬送的芙莉莲》对每个源走一遍「搜索 → 选集 → 解析」，播放时自动暂停。",
+                style = MaterialTheme.typography.bodySmall, color = Palette.TextDim,
+            )
+        }
         items(sorted, key = { it.rule.name }) { r ->
-            RuleRow(r, health[r.rule.name]) { scope.launch { graph.rules.setEnabled(r.rule.name, !r.state.enabled); graph.finder.invalidate() } }
+            RuleRow(
+                r, health[r.rule.name],
+                captchaPending = r.rule.name in pendingCaptcha,
+                onVerify = { graph.captcha.begin(r.rule) },
+            ) { scope.launch { graph.rules.setEnabled(r.rule.name, !r.state.enabled); graph.finder.invalidate() } }
         }
     }
 }
 
 @Composable
-private fun RuleRow(r: InstalledRule, h: RuleHealth?, onToggle: () -> Unit) {
-    val active = r.state.enabled && !r.rule.needsCaptcha
-    TvCard(onClick = onToggle, modifier = Modifier.fillMaxWidth(), focusedScale = 1.02f) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(r.rule.name, style = MaterialTheme.typography.titleMedium, color = if (active) Palette.Text else Palette.TextDim)
-                    Tag("v${r.rule.version}")
-                    Tag(if (r.rule.usesApiSearch) "API" else "XPath")
-                    if (r.state.custom) Tag("自定义")
-                    if (r.rule.needsCaptcha) Tag("需验证码", Palette.Bad)
-                }
-                val stats = h?.let {
-                    val total = it.searchOk + it.searchFail + it.resolveOk + it.resolveFail
-                    if (total == 0) "暂无统计" else buildString {
-                        append("成功率 ${(it.successRate * 100).roundToInt()}%")
-                        if (it.avgResolveMs > 0) append(" · 平均解析 %.1fs".format(it.avgResolveMs / 1000f))
-                        if (it.lastError.isNotBlank()) append(" · 最近错误：${it.lastError.take(40)}")
+private fun RuleRow(r: InstalledRule, h: RuleHealth?, captchaPending: Boolean, onVerify: () -> Unit, onToggle: () -> Unit) {
+    val active = r.state.enabled
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        TvCard(onClick = onToggle, modifier = Modifier.weight(1f), focusedScale = 1.02f) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(r.rule.name, style = MaterialTheme.typography.titleMedium, color = if (active) Palette.Text else Palette.TextDim)
+                        Tag("v${r.rule.version}")
+                        Tag(if (r.rule.usesApiSearch) "API" else "XPath")
+                        if (r.state.custom) Tag("自定义")
+                        if (r.rule.needsCaptcha) Tag(if (r.rule.antiCrawlerConfig?.needsUser == true) "验证码" else "自动验证", Palette.Moon)
+                        probeTag(h)?.let { (text, color) -> Tag(text, color) }
                     }
-                } ?: "暂无统计"
-                Text(stats, style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, maxLines = 1)
+                    Text(stats(h), style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, maxLines = 1)
+                }
+                Text(
+                    if (r.state.enabled) "已启用" else "已停用",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (active) Palette.Ok else Palette.TextDim,
+                )
             }
-            Text(
-                when {
-                    r.rule.needsCaptcha -> "不可用"
-                    r.state.enabled -> "已启用"
-                    else -> "已停用"
-                },
-                style = MaterialTheme.typography.titleMedium,
-                color = if (active) Palette.Ok else Palette.TextDim,
-            )
         }
+        if (captchaPending) PillButton("🔒 验证", onClick = onVerify)
+    }
+}
+
+private fun probeTag(h: RuleHealth?): Pair<String, androidx.compose.ui.graphics.Color>? {
+    val ok = h?.probeOk
+    return when {
+        h == null || h.probeAt == 0L -> null
+        ok == true -> "体检可用 %.1fs".format(h.probeMs / 1000f) to Palette.Ok
+        ok == false -> "体检失败" to Palette.Bad
+        else -> "体检跳过" to Palette.TextDim
+    }
+}
+
+private fun stats(h: RuleHealth?): String {
+    if (h == null) return "暂无统计"
+    val total = h.searchOk + h.searchFail + h.resolveOk + h.resolveFail
+    val parts = mutableListOf<String>()
+    if (total > 0) parts += "成功率 ${(h.successRate * 100).roundToInt()}%"
+    if (h.avgResolveMs > 0) parts += "平均解析 %.1fs".format(h.avgResolveMs / 1000f)
+    if (h.probeAt > 0 && h.probeOk != true && h.probeError.isNotBlank()) {
+        parts += "体检：${h.probeError.take(40)}（${ago(h.probeAt)}）"
+    } else if (h.lastError.isNotBlank()) {
+        parts += "最近错误：${h.lastError.take(40)}"
+    }
+    return parts.joinToString(" · ").ifEmpty { "暂无统计" }
+}
+
+private fun ago(t: Long): String {
+    val m = (System.currentTimeMillis() - t) / 60_000
+    return when {
+        m < 1 -> "刚刚"
+        m < 60 -> "$m 分钟前"
+        m < 48 * 60 -> "${m / 60} 小时前"
+        else -> "${m / 1440} 天前"
     }
 }
 
