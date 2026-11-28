@@ -1,9 +1,11 @@
 package com.panpan.tsukimi.data.danmaku
 
+import com.panpan.tsukimi.BuildConfig
 import com.panpan.tsukimi.core.AppJson
 import com.panpan.tsukimi.core.Http
 import com.panpan.tsukimi.core.HttpException
 import com.panpan.tsukimi.core.await
+import com.panpan.tsukimi.data.store.AppSettings
 import com.panpan.tsukimi.data.store.DanmakuBinding
 import com.panpan.tsukimi.data.store.JsonFileStore
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,16 @@ internal data class ApiMatch(val episodeId: Long, val animeTitle: String = "", v
 
 @Serializable
 private data class ApiMatchResponse(val success: Boolean, val isMatched: Boolean = false, val matches: List<ApiMatch> = emptyList())
+
+internal fun AppSettings.danmuApiConfiguration(
+    defaultUrl: String = BuildConfig.DANMU_API_URL,
+    defaultToken: String = BuildConfig.DANMU_API_TOKEN,
+): Pair<String, String>? {
+    // 手动地址始终使用手动填写的 Token，避免把预置 Token 发给其他实例。
+    val url = danmuApiUrl ?: defaultUrl
+    val token = if (danmuApiUrl == null) defaultToken else danmuApiToken
+    return url.takeIf { it.isNotBlank() }?.let { it to token }
+}
 
 class DanmuApiClient(http: OkHttpClient, private val configuration: () -> Pair<String, String>?) {
     // 访问令牌可能在 URL 中。避免转发到重定向目标或写入共享 HTTP 磁盘缓存。

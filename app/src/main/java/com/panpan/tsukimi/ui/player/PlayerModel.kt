@@ -15,6 +15,7 @@ import com.panpan.tsukimi.data.bangumi.BgmEpisode
 import com.panpan.tsukimi.data.bangumi.BgmSubject
 import com.panpan.tsukimi.data.bangumi.CollectionType
 import com.panpan.tsukimi.data.danmaku.DanmakuAnime
+import com.panpan.tsukimi.data.danmaku.danmuApiConfiguration
 import com.panpan.tsukimi.data.danmaku.DanmakuItem
 import com.panpan.tsukimi.data.store.AppSettings
 import com.panpan.tsukimi.data.store.DanmakuProvider
@@ -411,7 +412,10 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
 
     private fun danmakuConnection(settings: AppSettings) = when (settings.danmakuProvider) {
         DanmakuProvider.DANDANPLAY -> Triple(settings.danmakuProvider, settings.dandanAppId, settings.dandanAppSecret)
-        DanmakuProvider.DANMU_API -> Triple(settings.danmakuProvider, settings.danmuApiUrl, settings.danmuApiToken)
+        DanmakuProvider.DANMU_API -> {
+            val (url, token) = settings.danmuApiConfiguration() ?: ("" to "")
+            Triple(settings.danmakuProvider, url, token)
+        }
     }
 
     private fun loadDanmaku(ep: BgmEpisode, index: Int, force: Boolean = false) {

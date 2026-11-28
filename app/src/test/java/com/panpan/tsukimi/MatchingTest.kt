@@ -76,6 +76,22 @@ class MatchingTest {
     }
 
     @Test
+    fun strictEpisodeSelectionSkipsMissingNumbersAndKeepsMovieAlternatives() {
+        val series = listOf(RuleRoad("默认", listOf(RuleEpisode("第01集", "a1"), RuleEpisode("第03集", "a3"))))
+        assertNull(SourceSession.pickEpisode(series, roadHint = 0, number = 2, index = 1, strictNumbers = true))
+        assertEquals(0 to 1, SourceSession.pickEpisode(series, roadHint = 0, number = 3, index = 2, strictNumbers = true))
+
+        val movie = listOf(
+            RuleRoad("TC中字", listOf(RuleEpisode("TC中字", "first"))),
+            RuleRoad("抢先版", listOf(RuleEpisode("抢先版", "second"))),
+        )
+        assertEquals(
+            listOf(1 to 0, 0 to 0),
+            SourceSession.episodeChoices(movie, roadHint = 1, number = 1, index = 0, strictNumbers = true),
+        )
+    }
+
+    @Test
     fun mediaUrlDetection() {
         assertTrue(MediaUrls.isDirect("https://cdn.x.com/a/index.m3u8?t=1"))
         assertTrue(MediaUrls.isDirect("https://cdn.x.com/v.mp4"))

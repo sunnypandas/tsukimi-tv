@@ -114,7 +114,7 @@ class WebDavSync(
                 bangumiToken = "", bangumiUsername = "", bangumiNickname = "",
                 dandanAppId = "", dandanAppSecret = "",
                 webdavUrl = "", webdavUser = "", webdavPassword = "",
-                danmakuProvider = DanmakuProvider.DANDANPLAY, danmuApiUrl = "", danmuApiToken = "",
+                danmakuProvider = DanmakuProvider.DANDANPLAY, danmuApiUrl = null, danmuApiToken = "",
             ),
             history = local.history.value,
             sourceMemory = local.sourceMemory.value,

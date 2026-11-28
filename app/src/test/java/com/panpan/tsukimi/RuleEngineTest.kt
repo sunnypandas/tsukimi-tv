@@ -1,6 +1,7 @@
 package com.panpan.tsukimi
 
 import com.panpan.tsukimi.core.AppJson
+import com.panpan.tsukimi.data.rule.ChapterLinkConfig
 import com.panpan.tsukimi.data.rule.JsonPathLite
 import com.panpan.tsukimi.data.rule.KazumiRule
 import com.panpan.tsukimi.data.rule.RuleEngine
@@ -62,6 +63,40 @@ class RuleEngineTest {
         assertEquals(2, roads[0].episodes.size)
         assertEquals("第02集", roads[0].episodes[1].name)
         assertEquals("https://www.agedm.io/play/1/1/2", roads[0].episodes[1].url)
+    }
+
+    @Test
+    fun buttonChaptersKeepFilmVersionsAndSortNumberedEpisodes() {
+        val rule = ageRule.copy(
+            chapterRoads = "//ul[@id='eps-ul']",
+            chapterResult = "//li[@ep_slug]",
+            chapterLinkConfig = ChapterLinkConfig(
+                detailIdPattern = "/([0-9]+)\\.html(?:[?#]|$)",
+                episodeIdAttribute = "ep_slug",
+                urlTemplate = "/_gp/@detailId/@episodeId",
+                sortByEpisodeNumber = true,
+                unnumberedAsRoads = true,
+            ),
+        )
+        val movie = """
+            <ul id="eps-ul">
+              <li ep_slug="tc"><a href="javascript:;">TC中字</a></li>
+              <li ep_slug="preview"><a href="javascript:;">抢先版</a></li>
+            </ul>
+        """.trimIndent()
+        val movieRoads = engine.parseXpathChapters(rule, movie, "/dongman/42.html")
+        assertEquals(listOf("TC中字", "抢先版"), movieRoads.map { it.name })
+        assertEquals("https://www.agedm.io/_gp/42/tc", movieRoads.first().episodes.single().url)
+
+        val series = """
+            <ul id="eps-ul">
+              <li ep_slug="ep03"><a href="javascript:;">第03集</a></li>
+              <li ep_slug="ep01"><a href="javascript:;">第01集</a></li>
+            </ul>
+        """.trimIndent()
+        val episodes = engine.parseXpathChapters(rule, series, "/dongman/43.html?ref=search").single().episodes
+        assertEquals(listOf("第01集", "第03集"), episodes.map { it.name })
+        assertEquals("https://www.agedm.io/_gp/43/ep03", episodes.last().url)
     }
 
     @Test

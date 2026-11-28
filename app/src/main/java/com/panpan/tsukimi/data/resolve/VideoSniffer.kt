@@ -17,7 +17,11 @@ import androidx.webkit.WebViewFeature
 import com.panpan.tsukimi.core.AppJson
 import com.panpan.tsukimi.core.Http
 import com.panpan.tsukimi.core.fetchText
+import com.panpan.tsukimi.data.rule.JsonPathLite
+import com.panpan.tsukimi.data.rule.JsonPathLite.asText
 import com.panpan.tsukimi.data.rule.KazumiRule
+import com.panpan.tsukimi.data.rule.PlaybackApiConfig
+import com.panpan.tsukimi.data.rule.RuleEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -123,6 +127,10 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
     }
 
     private suspend fun resolveNow(pageUrl: String, rule: KazumiRule, timeoutMs: Long): ResolvedStream {
+        rule.playbackApiConfig?.let { api ->
+            return withTimeoutOrNull(timeoutMs) { resolvePlaybackApi(pageUrl, rule, api) }
+                ?: throw SniffException("播放接口超时（${timeoutMs / 1000}s）")
+        }
         // 播放页地址本身就是直链，或在参数里夹带直链（部分 API 规则如此）
         MediaUrls.directOrEmbedded(pageUrl)?.let { media ->
             val stream = ResolvedStream(media, headersFor(rule, pageUrl), MediaUrls.isHls(media))
@@ -161,6 +169,36 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                 web.cancel()
             }
         }
+    }
+
+    private suspend fun resolvePlaybackApi(pageUrl: String, rule: KazumiRule, api: PlaybackApiConfig): ResolvedStream {
+        val started = System.currentTimeMillis()
+        val headers = headersFor(rule, rule.baseUrl)
+        val request = Request.Builder().url(pageUrl).header("Accept", "application/json")
+            .apply {
+                headers.forEach { (name, value) -> header(name, value) }
+                api.headers.forEach { (name, value) -> header(name, value) }
+            }.build()
+        val raw = http.fetchText(request)
+        val json = AppJson.parseToJsonElement(raw)
+        val urls = JsonPathLite.read(json, api.urlListPath)
+            .map { RuleEngine.normalizeUrl(rule.baseUrl, it.asText()) }
+            .filter { it.isNotBlank() && !MediaUrls.isAd(it) }
+            .distinct()
+        var rejected: String? = null
+        for (url in urls) {
+            val stream = ResolvedStream(url, headers, MediaUrls.isHls(url))
+            val playable = when (val verdict = checker.check(stream)) {
+                is StreamChecker.Verdict.Ok -> verdict.stream.also { logChecked(rule, verdict) }
+                StreamChecker.Verdict.Unknown -> stream
+                is StreamChecker.Verdict.Bad -> {
+                    rejected = verdict.reason
+                    continue
+                }
+            }
+            return playable.copy(elapsedMs = System.currentTimeMillis() - started)
+        }
+        throw SniffException(rejected?.let { "播放线路不可用：$it" } ?: "播放接口没有返回可用线路")
     }
 
     private suspend fun sniff(pageUrl: String, rule: KazumiRule, timeoutMs: Long): ResolvedStream =

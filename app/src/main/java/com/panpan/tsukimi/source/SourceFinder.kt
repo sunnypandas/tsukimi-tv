@@ -135,7 +135,7 @@ class SourceSession internal constructor(
             local.awaitLoaded()
             var active = rules.activeRules()
             // 首次启动时规则可能还在同步：等同步结束再搜索
-            if (active.isEmpty() && rules.syncing.value) {
+            if ((active.isEmpty() || !rules.hasNonBundledRules) && rules.syncing.value) {
                 rules.syncing.first { !it }
                 active = rules.activeRules()
             }
@@ -375,7 +375,7 @@ class SourceSession internal constructor(
         roadIndex: Int? = null,
     ): PlayableSource {
         val c = if (roadIndex != null) candidate.copy(roadHint = roadIndex) else candidate
-        return attempt(c, episodeNumber, episodeIndex, onEvent = {}).also { current = it }
+        return attempt(c, episodeNumber, episodeIndex, onEvent = {}, selectedRoad = roadIndex).also { current = it }
     }
 
     private suspend fun attempt(
@@ -384,6 +384,7 @@ class SourceSession internal constructor(
         episodeIndex: Int,
         onEvent: (ResolveEvent) -> Unit,
         totalEpisodes: Int = 0,
+        selectedRoad: Int? = null,
     ): PlayableSource {
         onEvent(ResolveEvent.Trying(c.key))
         Log.d(TAG, "[${c.key}] 尝试解析第 $episodeNumber 集（${c.title}）")
@@ -395,14 +396,30 @@ class SourceSession internal constructor(
             if (!c.remembered && totalEpisodes >= 24 && maxEps * 10 < totalEpisodes) {
                 throw IllegalStateException("集数不符（$maxEps / $totalEpisodes），疑似不是同一部")
             }
-            val (roadIdx, epIdx) = pickEpisode(roads, c.roadHint, episodeNumber, episodeIndex)
-                ?: throw IllegalStateException("该源没有第 $episodeNumber 集")
-            val ep = roads[roadIdx].episodes[epIdx]
-            val cached = streamCache[ep.url]?.takeIf { System.currentTimeMillis() - it.resolvedAt < STREAM_TTL_MS }
-            val stream = cached ?: sniffer.resolve(ep.url, c.rule).also { streamCache[ep.url] = it }
-            if (cached == null) local.recordHealth(c.key, search = false, ok = true, elapsedMs = System.currentTimeMillis() - t0)
-            Log.d(TAG, "[${c.key}] 解析成功 ${System.currentTimeMillis() - t0}ms: ${stream.url}")
-            return PlayableSource(c, roads, roadIdx, epIdx, ep, stream)
+            val config = c.rule.chapterLinkConfig
+            val choices = episodeChoices(roads, c.roadHint, episodeNumber, episodeIndex, config?.sortByEpisodeNumber == true)
+            val attempts = when {
+                config?.unnumberedAsRoads != true -> choices.take(1)
+                selectedRoad != null -> choices.filter { (roadIdx, _) -> roadIdx == selectedRoad }
+                else -> choices
+            }
+            var lastFailure: Exception? = null
+            for ((roadIdx, epIdx) in attempts) {
+                val ep = roads[roadIdx].episodes[epIdx]
+                val cached = streamCache[ep.url]?.takeIf { System.currentTimeMillis() - it.resolvedAt < STREAM_TTL_MS }
+                val stream = try {
+                    cached ?: sniffer.resolve(ep.url, c.rule).also { streamCache[ep.url] = it }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastFailure = e
+                    continue
+                }
+                if (cached == null) local.recordHealth(c.key, search = false, ok = true, elapsedMs = System.currentTimeMillis() - t0)
+                Log.d(TAG, "[${c.key}] 解析成功 ${System.currentTimeMillis() - t0}ms: ${stream.url}")
+                return PlayableSource(c, roads, roadIdx, epIdx, ep, stream)
+            }
+            throw lastFailure ?: IllegalStateException("该源没有第 $episodeNumber 集")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -452,7 +469,10 @@ class SourceSession internal constructor(
         scope.launch {
             runCatching {
                 val roads = roadsOf(c)
-                val (r, e) = pickEpisode(roads, current?.roadIndex ?: c.roadHint, episodeNumber, episodeIndex) ?: return@launch
+                val (r, e) = pickEpisode(
+                    roads, current?.roadIndex ?: c.roadHint, episodeNumber, episodeIndex,
+                    strictNumbers = c.rule.chapterLinkConfig?.sortByEpisodeNumber == true,
+                ) ?: return@launch
                 val url = roads[r].episodes[e].url
                 if (streamCache[url] == null) streamCache[url] = sniffer.resolve(url, c.rule)
                 Log.d(TAG, "预解析完成：第 $episodeNumber 集")
@@ -471,15 +491,31 @@ class SourceSession internal constructor(
         const val MIN_MATCH = 0.72
         private const val GOOD_MATCH = 0.9
 
-        /** 在线路中定位某一集：先按集名里的数字匹配，再按序号回退。返回（线路下标, 集下标）。 */
-        fun pickEpisode(roads: List<RuleRoad>, roadHint: Int, number: Int, index: Int): Pair<Int, Int>? {
+        fun pickEpisode(
+            roads: List<RuleRoad>, roadHint: Int, number: Int, index: Int, strictNumbers: Boolean = false,
+        ): Pair<Int, Int>? = episodeChoices(roads, roadHint, number, index, strictNumbers).firstOrNull()
+
+        /** 先跨线路按集号匹配，再按位置回退。严格模式只允许无编号线路按位置回退。 */
+        internal fun episodeChoices(
+            roads: List<RuleRoad>, roadHint: Int, number: Int, index: Int, strictNumbers: Boolean,
+        ): List<Pair<Int, Int>> {
             val order = (listOf(roadHint) + roads.indices.filter { it != roadHint }).filter { it in roads.indices }
-            for (r in order) {
-                val i = roads[r].episodes.indexOfFirst { Episodes.parseNumber(it.name)?.toInt() == number }
-                if (i >= 0) return r to i
+            val exact = order.mapNotNull { r ->
+                val i = roads[r].episodes.indexOfFirst {
+                    val parsed = Episodes.parseNumber(it.name)
+                    if (strictNumbers) parsed == number.toDouble() else parsed?.toInt() == number
+                }
+                if (i >= 0) r to i else null
             }
-            for (r in order) if (index in roads[r].episodes.indices) return r to index
-            return null
+            if (exact.isNotEmpty()) return exact
+            return order.mapNotNull { r ->
+                val episodes = roads[r].episodes
+                if (index in episodes.indices && (!strictNumbers || episodes.none { Episodes.parseNumber(it.name) != null })) {
+                    r to index
+                } else {
+                    null
+                }
+            }
         }
     }
 }

@@ -37,8 +37,9 @@ data class AppSettings(
     val savedFilters: List<SavedFilter> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val danmakuProvider: DanmakuProvider = DanmakuProvider.DANDANPLAY,
+    /** 未设置时使用包内配置；空字符串表示在本机明确清除。 */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
-    val danmuApiUrl: String = "",
+    val danmuApiUrl: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val danmuApiToken: String = "",
 ) {

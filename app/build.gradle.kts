@@ -6,13 +6,18 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-// 弹弹play 凭证等私密配置放在 local.properties（不入库），也可以运行时在手机控制台里填写。
+// 弹幕服务的私密配置放在 local.properties（不入库），也可以运行时在手机控制台里填写。
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
-fun quoted(key: String): String = "\"" + (localProps.getProperty(key) ?: "").replace("\"", "\\\"") + "\""
+fun quoted(key: String): String = "\"" + localProps.getProperty(key, "")
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+    .replace("\r", "\\r")
+    .replace("\n", "\\n")
+    .replace("\t", "\\t") + "\""
 
 android {
     namespace = "com.panpan.tsukimi"
@@ -22,11 +27,13 @@ android {
         applicationId = "com.panpan.tsukimi"
         minSdk = 24
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3.0"
+        versionCode = 6
+        versionName = "0.3.2"
 
         buildConfigField("String", "DANDAN_APP_ID", quoted("dandanplay.appId"))
         buildConfigField("String", "DANDAN_APP_SECRET", quoted("dandanplay.appSecret"))
+        buildConfigField("String", "DANMU_API_URL", "\"\"")
+        buildConfigField("String", "DANMU_API_TOKEN", "\"\"")
     }
 
     buildFeatures {
@@ -51,6 +58,8 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
+            buildConfigField("String", "DANMU_API_URL", quoted("danmuApi.url"))
+            buildConfigField("String", "DANMU_API_TOKEN", quoted("danmuApi.token"))
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

@@ -3,6 +3,8 @@ package com.panpan.tsukimi
 import com.panpan.tsukimi.core.AppJson
 import com.panpan.tsukimi.data.danmaku.DanmuApiClient
 import com.panpan.tsukimi.data.danmaku.DanmuApiRepository
+import com.panpan.tsukimi.data.danmaku.danmuApiConfiguration
+import com.panpan.tsukimi.data.store.AppSettings
 import com.panpan.tsukimi.data.store.DanmakuBinding
 import com.panpan.tsukimi.data.store.JsonFileStore
 import fi.iki.elonen.NanoHTTPD
@@ -25,6 +27,27 @@ import java.util.concurrent.atomic.AtomicReference
 
 class DanmuApiTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun bundledConfigurationRespectsOverridesAndExplicitClear() {
+        val bundledUrl = "http://lan.example:9321"
+        val bundledToken = "bundled-fixture"
+        val serializer = AppSettings.serializer()
+        val unset = AppJson.decodeFromString(serializer, "{}")
+        assertEquals(bundledUrl to bundledToken, unset.danmuApiConfiguration(bundledUrl, bundledToken))
+        assertNull(unset.danmuApiConfiguration("", bundledToken))
+
+        val manual = AppJson.decodeFromString(serializer, """{"danmuApiUrl":"https://relay.example"}""")
+        assertEquals("https://relay.example" to "", manual.danmuApiConfiguration(bundledUrl, bundledToken))
+        assertEquals(
+            "https://relay.example" to "manual-fixture",
+            manual.copy(danmuApiToken = "manual-fixture").danmuApiConfiguration(bundledUrl, bundledToken),
+        )
+
+        val cleared = unset.copy(danmuApiUrl = "")
+        val restored = AppJson.decodeFromString(serializer, AppJson.encodeToString(serializer, cleared))
+        assertNull(restored.danmuApiConfiguration(bundledUrl, bundledToken))
+    }
 
     @Test
     fun normalizesBaseAndKeepsSeasonInMatch() {

@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.panpan.tsukimi.BuildConfig
+import com.panpan.tsukimi.data.danmaku.DanmuApiClient
 import com.panpan.tsukimi.data.store.AppSettings
 import com.panpan.tsukimi.data.store.DanmakuProvider
 import com.panpan.tsukimi.ui.components.ActionRow
@@ -94,15 +95,28 @@ fun SettingsTab() {
                 item(key = provider.name) {
                     val direct = provider == DanmakuProvider.DANDANPLAY
                     val configured = if (direct) graph.dandan.configured else graph.danmuApi.configured
+                    val restorePreset = !direct && !configured && s.danmuApiUrl == "" &&
+                        DanmuApiClient.normalizeBaseUrl(BuildConfig.DANMU_API_URL) != null
                     val state = if (configured) "已配置" else "未配置"
                     ActionRow(
                         provider.displayName,
                         if (s.danmakuProvider == provider) "使用中 · $state" else state,
                         onClick = {
-                            update { it.copy(danmakuProvider = provider) }
-                            if (!configured) graph.console.refreshAddress()
+                            update {
+                                if (restorePreset && it.danmuApiUrl == "") {
+                                    it.copy(danmakuProvider = provider, danmuApiUrl = null, danmuApiToken = "")
+                                } else {
+                                    it.copy(danmakuProvider = provider)
+                                }
+                            }
+                            if (!configured && !restorePreset) graph.console.refreshAddress()
                         },
-                        hint = if (direct) "扫码在手机控制台填写 AppId 和 AppSecret" else "扫码在手机控制台填写 API 地址和可选 Token",
+                        hint = when {
+                            direct -> "扫码在手机控制台填写 AppId 和 AppSecret"
+                            restorePreset -> "按确认键恢复安装包预置配置"
+                            configured && s.danmuApiUrl == null -> "使用安装包预置配置"
+                            else -> "扫码在手机控制台填写 API 地址和可选 Token"
+                        },
                     )
                 }
             }

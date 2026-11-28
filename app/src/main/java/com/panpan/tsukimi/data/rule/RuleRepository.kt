@@ -1,5 +1,6 @@
 package com.panpan.tsukimi.data.rule
 
+import android.content.res.AssetManager
 import android.util.Log
 import com.panpan.tsukimi.core.AppJson
 import com.panpan.tsukimi.core.Http
@@ -35,18 +36,20 @@ data class InstalledRule(val rule: KazumiRule, val state: RuleState)
 data class SyncResult(val installed: Int, val updated: Int, val failed: Int, val mirror: String)
 
 /**
- * 规则的安装、订阅更新与启用状态。规则以原始 JSON 保存在 files/rules/ 下。
+ * 规则的安装、订阅更新与启用状态。订阅及手工规则保存在 files/rules/ 下。
  */
 class RuleRepository(
     private val http: OkHttpClient,
     private val settings: SettingsStore,
     filesDir: File,
+    assets: AssetManager,
 ) {
     private val dir = File(filesDir, "rules").apply { mkdirs() }
     private val stateStore = JsonFileStore(
         File(filesDir, "rules_state.json"),
         MapSerializer(String.serializer(), RuleState.serializer()),
     ) { emptyMap() }
+    private val bundledRules by lazy { loadBundledRules(assets) }
 
     private val _rules = MutableStateFlow<List<InstalledRule>>(emptyList())
     val rules: StateFlow<List<InstalledRule>> = _rules.asStateFlow()
@@ -66,6 +69,9 @@ class RuleRepository(
 
     suspend fun awaitLoaded() = loaded.await()
 
+    val hasNonBundledRules: Boolean
+        get() = _rules.value.any { it.state.custom || it.rule.name !in bundledRules }
+
     /** 参与自动选源的规则。有验证码的站点也参与：遇到验证页时交给 CaptchaSolver。 */
     fun activeRules(): List<KazumiRule> = _rules.value.filter { it.state.enabled }.map { it.rule }
 
@@ -73,12 +79,34 @@ class RuleRepository(
 
     private fun fileOf(name: String) = File(dir, name.replace(Regex("[^A-Za-z0-9_.-]"), "_") + ".json")
 
+    private fun loadBundledRules(assets: AssetManager): Map<String, KazumiRule> {
+        val files = runCatching { assets.list("rules").orEmpty() }.getOrElse {
+            Log.w(TAG, "无法读取内置规则目录", it)
+            return emptyMap()
+        }
+        return files.filter { it.endsWith(".json") }.mapNotNull { filename ->
+            runCatching {
+                val json = assets.open("rules/$filename").bufferedReader().use { it.readText() }
+                val rule = AppJson.decodeFromString(KazumiRule.serializer(), json)
+                require(rule.name == filename.removeSuffix(".json")) { "内置规则名与文件名不一致" }
+                rule
+            }.getOrElse {
+                Log.w(TAG, "无法加载内置规则 $filename", it)
+                null
+            }
+        }.associateBy { it.name }
+    }
+
     private fun loadAll(): List<InstalledRule> {
-        val states = runCatching { stateStore.value }.getOrDefault(emptyMap())
-        return dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
+        val states = stateStore.value
+        val saved = dir.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
             runCatching { AppJson.decodeFromString(KazumiRule.serializer(), f.readText()) }.getOrNull()
-        }.map { r -> InstalledRule(r, states[r.name] ?: RuleState(enabled = true, version = r.version)) }
-            .sortedBy { it.rule.name.lowercase() }
+        }.associateBy { it.name }
+        val bundled = bundledRules.filterKeys { name -> name !in saved || states[name]?.custom != true }
+        return (saved + bundled).values.map { rule ->
+            val state = states[rule.name] ?: RuleState(version = rule.version)
+            InstalledRule(rule, if (rule.name in bundled) state.copy(version = rule.version, custom = false) else state)
+        }.sortedBy { it.rule.name.lowercase() }
     }
 
     private suspend fun reload() {
@@ -174,7 +202,7 @@ class RuleRepository(
                 if (mirrorIdx >= 0) settings.update { it.copy(preferredMirror = mirrorIdx) }
 
                 val installed = _rules.value.associateBy { it.rule.name }
-                val todo = index.filter { e ->
+                val todo = index.filterNot { it.name in bundledRules }.filter { e ->
                     val local = installed[e.name]
                     (local == null && installNew) || (local != null && !local.state.custom && local.rule.version != e.version)
                 }
@@ -187,6 +215,7 @@ class RuleRepository(
                                     val json = get(base + e.name + ".json", 10_000)
                                     val existed = installed.containsKey(e.name)
                                     val rule = AppJson.decodeFromString(KazumiRule.serializer(), json)
+                                    require(rule.name !in bundledRules) { "仓库规则与内置规则重名" }
                                     withContext(Dispatchers.IO) { fileOf(rule.name).writeText(json) }
                                     val prev = installed[e.name]?.state
                                     stateStore.update {

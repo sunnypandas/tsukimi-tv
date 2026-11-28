@@ -4,6 +4,10 @@
 dandanplay.appId=
 dandanplay.appSecret=
 
+# 可选：Release 包预置的聚合弹幕 API 地址与 Token。请通过手机控制台覆盖或清除。
+danmuApi.url=
+danmuApi.token=
+
 # 可选：自定义 Release 签名（换电脑或 CI 构建时仍可覆盖安装；不填则默认用本机 debug 签名）
 # signing.storeFile=release.jks
 # signing.storePassword=

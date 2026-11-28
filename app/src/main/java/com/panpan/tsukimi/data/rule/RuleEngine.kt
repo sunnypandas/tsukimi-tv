@@ -1,6 +1,7 @@
 package com.panpan.tsukimi.data.rule
 
 import com.panpan.tsukimi.core.AppJson
+import com.panpan.tsukimi.core.Episodes
 import com.panpan.tsukimi.core.Http
 import com.panpan.tsukimi.core.HttpException
 import com.panpan.tsukimi.core.fetchText
@@ -59,7 +60,9 @@ class RuleEngine(private val http: OkHttpClient) {
             throw RuleException.Format(rule.name, e.message ?: e.javaClass.simpleName)
         }
         if (items.isEmpty()) throw RuleException.NoResult(rule.name)
-        items
+        if (rule.titleAliases.isEmpty()) items else items.map { item ->
+            rule.titleAliases[item.name]?.let { item.copy(name = it) } ?: item
+        }
     }
 
     suspend fun chapters(rule: KazumiRule, source: String): List<RuleRoad> = withContext(Dispatchers.IO) {
@@ -78,7 +81,7 @@ class RuleEngine(private val http: OkHttpClient) {
             throw RuleException.Network(rule.name, e)
         }
         val roads = try {
-            if (rule.usesApiChapter) parseApiChapters(rule, raw, source) else parseXpathChapters(rule, raw)
+            if (rule.usesApiChapter) parseApiChapters(rule, raw, source) else parseXpathChapters(rule, raw, source)
         } catch (e: RuleException) {
             throw e
         } catch (e: Exception) {
@@ -177,21 +180,39 @@ class RuleEngine(private val http: OkHttpClient) {
         }
     }
 
-    internal fun parseXpathChapters(rule: KazumiRule, html: String): List<RuleRoad> {
+    internal fun parseXpathChapters(rule: KazumiRule, html: String, source: String = ""): List<RuleRoad> {
         val document = Jsoup.parse(html)
         val doc = JXDocument.create(document)
+        val links = rule.chapterLinkConfig
+        val detailId = links?.let {
+            Regex(it.detailIdPattern).find(source)?.groupValues?.getOrNull(1)?.takeIf(String::isNotBlank)
+                ?: throw RuleException.Format(rule.name, "详情地址没有匹配到作品 ID")
+        }
         val roads = mutableListOf<RuleRoad>()
         // 个别规则用 "//" 表示“整页就是一条线路”
         val roadNodes = if (rule.chapterRoads.trim() in setOf("//", "/", ".", "")) listOf(JXNode.create(document))
         else doc.selN(rule.chapterRoads)
         for (roadNode in roadNodes) {
             val episodes = roadNode.sel(rule.chapterResult).mapIndexedNotNull { i, ep ->
-                val href = ep.attr("href")?.trim().orEmpty()
-                if (href.isEmpty()) return@mapIndexedNotNull null
+                val id = ep.attr(links?.episodeIdAttribute ?: "href")?.trim().orEmpty()
+                if (id.isEmpty()) return@mapIndexedNotNull null
+                val href = if (links == null) id else render(
+                    rule, links.urlTemplate, mapOf("detailId" to detailId.orEmpty(), "episodeId" to id), encode = true,
+                )
+                val url = normalizeUrl(rule.baseUrl, href)
+                if (url.isEmpty()) return@mapIndexedNotNull null
                 val name = ep.text().replace(Regex("\\s+"), "").ifEmpty { "第${i + 1}集" }
-                RuleEpisode(name, normalizeUrl(rule.baseUrl, href))
+                RuleEpisode(name, url)
             }
-            if (episodes.isNotEmpty()) roads += RuleRoad("线路${roads.size + 1}", episodes)
+            if (episodes.isEmpty()) continue
+            if (links?.unnumberedAsRoads == true && episodes.none { Episodes.parseNumber(it.name) != null }) {
+                roads += episodes.map { RuleRoad(it.name, listOf(it)) }
+            } else {
+                val ordered = if (links?.sortByEpisodeNumber == true) {
+                    episodes.sortedBy { Episodes.parseNumber(it.name) ?: Double.POSITIVE_INFINITY }
+                } else episodes
+                roads += RuleRoad("线路${roads.size + 1}", ordered)
+            }
         }
         return roads
     }

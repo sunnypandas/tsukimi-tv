@@ -1,0 +1,31 @@
+{
+  "api": "9",
+  "type": "anime",
+  "name": "nnyy",
+  "version": "1.0",
+  "useWebview": false,
+  "useNativePlayer": true,
+  "baseURL": "https://nnyy.in/",
+  "searchURL": "https://nnyy.in/so?q=@keyword",
+  "searchList": "//div[@class='lists-content']/ul/li",
+  "searchName": "//h2/a",
+  "searchResult": "//h2/a",
+  "chapterRoads": "//ul[@id='eps-ul']",
+  "chapterResult": "//li[@ep_slug]",
+  "titleAliases": {
+    "魔法少女小圆：沃普尔吉斯的回天": "剧场版 魔法少女小圆〈瓦尔普吉斯的回天〉"
+  },
+  "chapterLinkConfig": {
+    "detailIdPattern": "/([0-9]+)\\.html(?:[?#]|$)",
+    "episodeIdAttribute": "ep_slug",
+    "urlTemplate": "https://nnyy.in/_gp/@detailId/@episodeId",
+    "sortByEpisodeNumber": true,
+    "unnumberedAsRoads": true
+  },
+  "playbackApiConfig": {
+    "urlListPath": "$.video_plays[*].play_data",
+    "headers": {
+      "X-Requested-With": "XMLHttpRequest"
+    }
+  }
+}

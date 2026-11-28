@@ -95,7 +95,9 @@ class RuleProber(
         val best = items.map { it to Titles.matchScore(PROBE_NAMES, it.name) }.maxByOrNull { it.second }
         if (best == null || best.second < SourceSession.MIN_MATCH) return null to "没有收录测试番剧"
         val roads = withTimeout(12_000) { engine.chapters(rule, best.first.src) }
-        val (r, e) = SourceSession.pickEpisode(roads, 0, 1, 0) ?: return false to "没有剧集"
+        val (r, e) = SourceSession.pickEpisode(
+            roads, 0, 1, 0, strictNumbers = rule.chapterLinkConfig?.sortByEpisodeNumber == true,
+        ) ?: return false to "没有剧集"
         sniffer.resolve(roads[r].episodes[e].url, rule, timeoutMs = 15_000, background = true)
         return true to ""
     }

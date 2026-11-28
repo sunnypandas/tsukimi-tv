@@ -117,7 +117,7 @@ fun CaptchaDialog() {
                             value = code,
                             onValueChange = { code = it.take(16) },
                             placeholder = "按确认键输入验证码",
-                            modifier = Modifier.width(300.dp),
+                            modifier = Modifier.width(380.dp),
                             fieldModifier = Modifier.focusRequester(fieldFocus),
                             imeAction = ImeAction.Done,
                             onSubmit = { graph.captcha.submit(code) },

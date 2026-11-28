@@ -20,6 +20,7 @@ import com.panpan.tsukimi.data.danmaku.DanmuApiRepository
 import com.panpan.tsukimi.data.danmaku.DanmakuProviderRepository
 import com.panpan.tsukimi.data.danmaku.DanmakuRepository
 import com.panpan.tsukimi.data.danmaku.DandanplayClient
+import com.panpan.tsukimi.data.danmaku.danmuApiConfiguration
 import com.panpan.tsukimi.core.WebViewCookieJar
 import com.panpan.tsukimi.data.resolve.CaptchaSolver
 import com.panpan.tsukimi.data.resolve.VideoSniffer
@@ -51,7 +52,7 @@ class AppGraph(val app: Application) {
     val settings = SettingsStore(app, appScope)
     val local = LocalData(app.filesDir)
     val bangumi = BangumiApi(http) { settings.current.bangumiToken }
-    val rules = RuleRepository(http, settings, app.filesDir)
+    val rules = RuleRepository(http, settings, app.filesDir, app.assets)
     val engine = RuleEngine(siteHttp)
     val sniffer = VideoSniffer(app, siteHttp)
     val captcha = CaptchaSolver(app, http)
@@ -80,10 +81,7 @@ class AppGraph(val app: Application) {
             else -> null
         }
     }
-    val danmuApi = DanmuApiClient(http) {
-        val s = settings.current
-        s.danmuApiUrl.takeIf { it.isNotBlank() }?.let { it to s.danmuApiToken }
-    }
+    val danmuApi = DanmuApiClient(http) { settings.current.danmuApiConfiguration() }
     private val directDanmaku = DanmakuRepository(dandan, local.danmakuBindings)
     private val aggregateDanmaku = DanmuApiRepository(danmuApi, local.danmuApiBindings)
     val danmaku: DanmakuProviderRepository
@@ -143,7 +141,7 @@ class AppGraph(val app: Application) {
             settings.awaitLoaded()
             rules.awaitLoaded()
             val stale = System.currentTimeMillis() - settings.current.lastRuleSyncAt > 24 * 3600_000L
-            if (rules.rules.value.isEmpty() || stale) syncRules(silent = rules.rules.value.isNotEmpty())
+            if (!rules.hasNonBundledRules || stale) syncRules(silent = rules.hasNonBundledRules)
             rules.enableCaptchaRulesOnce(java.io.File(app.filesDir, "rules_captcha_v1"))
         }
         scheduleProbe()
@@ -212,7 +210,7 @@ class AppGraph(val app: Application) {
                         kotlinx.coroutines.delay(1500)
                         console.refreshAddress()
                         _networkBack.emit(Unit)
-                        if (rules.rules.value.isEmpty()) syncRules(silent = true)
+                        if (!rules.hasNonBundledRules) syncRules(silent = true)
                     }
                 }
             })

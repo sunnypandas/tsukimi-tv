@@ -34,6 +34,9 @@ data class KazumiRule(
     val searchApiConfig: ApiSearchConfig? = null,
     val chapterApiConfig: ApiChapterConfig? = null,
     val antiCrawlerConfig: AntiCrawlerConfig? = null,
+    val titleAliases: Map<String, String> = emptyMap(),
+    val chapterLinkConfig: ChapterLinkConfig? = null,
+    val playbackApiConfig: PlaybackApiConfig? = null,
 ) {
     val usesApiSearch get() = searchMode == MODE_API
     val usesApiChapter get() = chapterMode == MODE_API
@@ -70,6 +73,23 @@ data class ApiSearchConfig(
 data class ApiEpisodePageConfig(
     val url: String = "",
     val query: Map<String, JsonElement> = emptyMap(),
+)
+
+/** 选集按钮携带 ID 时，用详情页和按钮的 ID 生成选集地址。 */
+@Serializable
+data class ChapterLinkConfig(
+    val detailIdPattern: String,
+    val episodeIdAttribute: String,
+    val urlTemplate: String,
+    val sortByEpisodeNumber: Boolean = false,
+    val unnumberedAsRoads: Boolean = false,
+)
+
+/** 选集地址返回 JSON 播放线路时，从响应中读取视频地址。 */
+@Serializable
+data class PlaybackApiConfig(
+    val urlListPath: String,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 @Serializable
