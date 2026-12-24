@@ -50,7 +50,7 @@ fun RulesScreen() {
     LaunchedEffect(Unit) { first.tryFocus() }
 
     val sorted = remember(rules, health) {
-        rules.sortedWith(compareByDescending<InstalledRule> { it.state.enabled }
+        rules.sortedWith(compareByDescending<InstalledRule> { it.state.active }
             .thenByDescending { health[it.rule.name]?.probeOk != false }
             .thenByDescending { (health[it.rule.name] ?: RuleHealth()).successRate })
     }
@@ -113,14 +113,17 @@ fun RulesScreen() {
                 r, health[r.rule.name],
                 captchaPending = r.rule.name in pendingCaptcha,
                 onVerify = { graph.captcha.begin(r.rule) },
-            ) { scope.launch { graph.rules.setEnabled(r.rule.name, !r.state.enabled); graph.finder.invalidate() } }
+            ) {
+                if (r.state.retired) graph.toast("官方已下架，重新上架后会自动同步")
+                else scope.launch { graph.rules.setEnabled(r.rule.name, !r.state.enabled); graph.finder.invalidate() }
+            }
         }
     }
 }
 
 @Composable
 private fun RuleRow(r: InstalledRule, h: RuleHealth?, captchaPending: Boolean, onVerify: () -> Unit, onToggle: () -> Unit) {
-    val active = r.state.enabled
+    val active = r.state.active
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         TvCard(onClick = onToggle, modifier = Modifier.weight(1f), focusedScale = 1.02f) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -136,7 +139,7 @@ private fun RuleRow(r: InstalledRule, h: RuleHealth?, captchaPending: Boolean, o
                     Text(stats(h), style = MaterialTheme.typography.bodySmall, color = Palette.TextDim, maxLines = 1)
                 }
                 Text(
-                    if (r.state.enabled) "已启用" else "已停用",
+                    if (r.state.retired) "官方已下架" else if (active) "已启用" else "已停用",
                     style = MaterialTheme.typography.titleMedium,
                     color = if (active) Palette.Ok else Palette.TextDim,
                 )

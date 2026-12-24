@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 片源体检：空闲时用一部各站基本都有的番，对每个启用的规则走一遍"搜索 → 选集 → 解析第 1 集"。
@@ -91,10 +91,12 @@ class RuleProber(
 
     /** 返回 (true, "") 表示能解析出视频；(null, 原因) 表示无法判断（没收录、需要验证）。 */
     private suspend fun probeOne(rule: com.panpan.tsukimi.data.rule.KazumiRule): Pair<Boolean?, String> {
-        val items = withTimeout(12_000) { engine.search(rule, PROBE_NAMES.first()) }
+        val items = withTimeoutOrNull(12_000) { engine.search(rule, PROBE_NAMES.first()) }
+            ?: return false to "搜索超时"
         val best = items.map { it to Titles.matchScore(PROBE_NAMES, it.name) }.maxByOrNull { it.second }
         if (best == null || best.second < SourceSession.MIN_MATCH) return null to "没有收录测试番剧"
-        val roads = withTimeout(12_000) { engine.chapters(rule, best.first.src) }
+        val roads = withTimeoutOrNull(12_000) { engine.chapters(rule, best.first.src) }
+            ?: return false to "选集超时"
         val (r, e) = SourceSession.pickEpisode(
             roads, 0, 1, 0, strictNumbers = rule.chapterLinkConfig?.sortByEpisodeNumber == true,
         ) ?: return false to "没有剧集"

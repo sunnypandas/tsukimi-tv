@@ -33,7 +33,7 @@ import java.io.File
 
 data class InstalledRule(val rule: KazumiRule, val state: RuleState)
 
-data class SyncResult(val installed: Int, val updated: Int, val failed: Int, val mirror: String)
+data class SyncResult(val installed: Int, val updated: Int, val failed: Int, val mirror: String, val retired: Int = 0)
 
 /**
  * 规则的安装、订阅更新与启用状态。订阅及手工规则保存在 files/rules/ 下。
@@ -72,8 +72,14 @@ class RuleRepository(
     val hasNonBundledRules: Boolean
         get() = _rules.value.any { it.state.custom || it.rule.name !in bundledRules }
 
+    /** 升级后第一次启动即核对旧订阅，避免沿用上一个版本的 24 小时同步时间。 */
+    val needsCatalogRefresh: Boolean
+        get() = _rules.value.any {
+            !it.state.custom && !it.state.retired && it.rule.name !in bundledRules && it.state.catalogUpdatedAt == null
+        }
+
     /** 参与自动选源的规则。有验证码的站点也参与：遇到验证页时交给 CaptchaSolver。 */
-    fun activeRules(): List<KazumiRule> = _rules.value.filter { it.state.enabled }.map { it.rule }
+    fun activeRules(): List<KazumiRule> = _rules.value.filter { it.state.active }.map { it.rule }
 
     fun find(name: String): KazumiRule? = _rules.value.firstOrNull { it.rule.name == name }?.rule
 
@@ -105,7 +111,7 @@ class RuleRepository(
         val bundled = bundledRules.filterKeys { name -> name !in saved || states[name]?.custom != true }
         return (saved + bundled).values.map { rule ->
             val state = states[rule.name] ?: RuleState(version = rule.version)
-            InstalledRule(rule, if (rule.name in bundled) state.copy(version = rule.version, custom = false) else state)
+            InstalledRule(rule, if (rule.name in bundled) state.copy(version = rule.version, custom = false, retired = false) else state)
         }.sortedBy { it.rule.name.lowercase() }
     }
 
@@ -120,7 +126,7 @@ class RuleRepository(
     suspend fun enableCaptchaRulesOnce(marker: File) {
         loaded.await()
         if (marker.exists()) return
-        val names = _rules.value.filter { it.rule.needsCaptcha && !it.state.enabled }.map { it.rule.name }
+        val names = _rules.value.filter { it.rule.needsCaptcha && !it.state.retired && !it.state.enabled }.map { it.rule.name }
         if (names.isNotEmpty()) {
             stateStore.update { m -> m + names.associateWith { (m[it] ?: RuleState()).copy(enabled = true) } }
             reload()
@@ -177,7 +183,8 @@ class RuleRepository(
     }
 
     private suspend fun get(url: String, timeoutMs: Long): String = withTimeout(timeoutMs) {
-        http.fetchText(Request.Builder().url(url).header("User-Agent", Http.BROWSER_UA).build())
+        http.fetchText(Request.Builder().url(url).header("User-Agent", Http.BROWSER_UA)
+            .header("Cache-Control", "no-cache").build())
     }
 
     /**
@@ -190,9 +197,14 @@ class RuleRepository(
         _syncing.value = true
         try {
             var lastError: Throwable? = null
+            val customRepo = settings.current.ruleRepoUrl.isNotBlank()
             for ((label, base) in repoBases()) {
                 val index = try {
-                    AppJson.decodeFromString(ListSerializer(RuleIndexEntry.serializer()), get(base + "index.json", 8_000))
+                    val entries = AppJson.decodeFromString(ListSerializer(RuleIndexEntry.serializer()), get(base + "index.json", 8_000))
+                    require(entries.all { it.name.isNotBlank() } && entries.distinctBy { it.name }.size == entries.size) {
+                        "规则索引包含空名或重名"
+                    }
+                    entries.filterNot { it.deprecated }.also { require(it.isNotEmpty()) { "规则索引为空" } }
                 } catch (e: Throwable) {
                     lastError = e
                     Log.w(TAG, "仓库 $label 不可用: ${e.message}")
@@ -204,7 +216,12 @@ class RuleRepository(
                 val installed = _rules.value.associateBy { it.rule.name }
                 val todo = index.filterNot { it.name in bundledRules }.filter { e ->
                     val local = installed[e.name]
-                    (local == null && installNew) || (local != null && !local.state.custom && local.rule.version != e.version)
+                    when {
+                        local == null -> installNew
+                        local.state.custom -> false
+                        else -> local.rule.version != e.version || local.state.retired ||
+                            local.state.fromCustomRepo != customRepo || local.state.catalogUpdatedAt != e.lastUpdate
+                    }
                 }
                 val sem = Semaphore(4)
                 val results = coroutineScope {
@@ -215,13 +232,16 @@ class RuleRepository(
                                     val json = get(base + e.name + ".json", 10_000)
                                     val existed = installed.containsKey(e.name)
                                     val rule = AppJson.decodeFromString(KazumiRule.serializer(), json)
-                                    require(rule.name !in bundledRules) { "仓库规则与内置规则重名" }
+                                    require(rule.name == e.name && (e.version.isBlank() || rule.version == e.version)) {
+                                        "规则与仓库索引不一致"
+                                    }
                                     withContext(Dispatchers.IO) { fileOf(rule.name).writeText(json) }
-                                    val prev = installed[e.name]?.state
-                                    stateStore.update {
-                                        it + (rule.name to RuleState(
-                                            enabled = prev?.enabled ?: true,
+                                    stateStore.update { states ->
+                                        states + (rule.name to RuleState(
+                                            enabled = states[rule.name]?.enabled ?: true,
                                             version = rule.version,
+                                            fromCustomRepo = customRepo,
+                                            catalogUpdatedAt = e.lastUpdate,
                                         ))
                                     }
                                     existed
@@ -230,6 +250,20 @@ class RuleRepository(
                         }
                     }.awaitAll()
                 }
+                // 成功拿到官方目录才处理下架。保留文件和手动开关，下载失败的在架项仍用本地版本。
+                val listed = index.mapTo(hashSetOf()) { it.name }
+                val retired = installed.values.filter { (rule, state) ->
+                    !customRepo && !state.custom && !state.fromCustomRepo && !state.retired &&
+                        rule.name !in bundledRules && rule.name !in listed
+                }
+                if (retired.isNotEmpty()) stateStore.update { states ->
+                    val next = states.toMutableMap()
+                    for ((rule, previous) in retired) {
+                        val current = states[rule.name] ?: previous
+                        if (!current.custom) next[rule.name] = current.copy(retired = true)
+                    }
+                    next
+                }
                 reload()
                 settings.update { it.copy(lastRuleSyncAt = System.currentTimeMillis()) }
                 return SyncResult(
@@ -237,6 +271,7 @@ class RuleRepository(
                     updated = results.count { it.getOrNull() == true },
                     failed = results.count { it.isFailure },
                     mirror = label,
+                    retired = retired.size,
                 )
             }
             throw lastError ?: IllegalStateException("没有可用的规则仓库")

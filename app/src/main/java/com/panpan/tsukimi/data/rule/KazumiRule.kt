@@ -151,6 +151,7 @@ data class RuleIndexEntry(
     val antiCrawlerEnabled: Boolean = false,
     val author: String = "",
     val lastUpdate: Long = 0,
+    val deprecated: Boolean = false,
 )
 
 data class SearchItem(val name: String, val src: String)

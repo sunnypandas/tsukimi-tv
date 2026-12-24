@@ -133,7 +133,7 @@ class AppGraph(val app: Application) {
         if (started) return
         started = true
         console.stateProvider = { consoleState() }
-        console.logsProvider = { Diagnostics.report(app, mapOf("规则" to rules.rules.value.joinToString { it.rule.name + if (it.state.enabled) "" else "(停用)" })) }
+        console.logsProvider = { Diagnostics.report(app, mapOf("规则" to rules.rules.value.joinToString { it.rule.name + if (it.state.active) "" else "(停用)" })) }
         appScope.launch(Dispatchers.IO) { console.start() }
         watchNetwork()
         appScope.launch { console.events.collect { handle(it) } }
@@ -141,7 +141,7 @@ class AppGraph(val app: Application) {
             settings.awaitLoaded()
             rules.awaitLoaded()
             val stale = System.currentTimeMillis() - settings.current.lastRuleSyncAt > 24 * 3600_000L
-            if (!rules.hasNonBundledRules || stale) syncRules(silent = rules.hasNonBundledRules)
+            if (!rules.hasNonBundledRules || rules.needsCatalogRefresh || stale) syncRules(silent = rules.hasNonBundledRules)
             rules.enableCaptchaRulesOnce(java.io.File(app.filesDir, "rules_captcha_v1"))
         }
         scheduleProbe()
@@ -224,10 +224,9 @@ class AppGraph(val app: Application) {
                 if (!silent) toast("规则正在同步中…")
                 return
             }
-            // 规则内容有更新时丢弃已有的找源结果；首次安装时等待中的会话会自动继续
-            if (r.updated > 0) finder.invalidate()
-            if (!silent || r.installed + r.updated > 0) {
-                toast("规则已同步（${r.mirror}）：新增 ${r.installed}，更新 ${r.updated}" + if (r.failed > 0) "，失败 ${r.failed}" else "")
+            local.pruneSourceMemory(rules.rules.value)
+            if (!silent || r.installed + r.updated + r.retired > 0) {
+                toast("规则已同步（${r.mirror}）：新增 ${r.installed}，更新 ${r.updated}，下架 ${r.retired}" + if (r.failed > 0) "，失败 ${r.failed}" else "")
             }
         } catch (e: Exception) {
             Log.w("AppGraph", "规则同步失败", e)
@@ -259,7 +258,7 @@ class AppGraph(val app: Application) {
             put("Bangumi", if (s.bangumiLoggedIn) "已登录 ${s.bangumiNickname.ifBlank { s.bangumiUsername }}" else "未登录")
             val configured = if (danmaku.configured) "已配置" else "未配置"
             put("弹幕", "${s.danmakuProvider.displayName} · $configured")
-            put("规则", "${rules.rules.value.count { it.state.enabled }}/${rules.rules.value.size} 启用")
+            put("规则", "${rules.rules.value.count { it.state.active }}/${rules.rules.value.size} 启用")
             put("WebDAV", if (s.webdavUrl.isBlank()) "未设置" else webdav.status.value.ifBlank { "已设置" })
         }
         nowPlaying.value?.let { p ->

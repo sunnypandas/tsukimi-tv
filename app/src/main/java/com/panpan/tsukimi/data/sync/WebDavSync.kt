@@ -139,6 +139,7 @@ class WebDavSync(
         local.sourceMemory.update { mine ->
             mergeMapsByTime(mine, remote.sourceMemory, preferRemoteOnTie = withSettings) { it.updatedAt }
         }
+        local.pruneSourceMemory(rules.rules.value)
         local.seriesPrefs.update { mine ->
             if (withSettings) mine + remote.seriesPrefs
             else mergeMapsByTime(mine, remote.seriesPrefs, preferRemoteOnTie = true) { it.updatedAt }

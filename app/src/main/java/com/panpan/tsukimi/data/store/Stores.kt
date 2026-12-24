@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.panpan.tsukimi.core.AppJson
+import com.panpan.tsukimi.data.rule.InstalledRule
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -186,6 +187,13 @@ class LocalData(dir: File) {
             } else {
                 m + (subjectId to raw.copy(updatedAt = System.currentTimeMillis()))
             }
+        }
+    }
+
+    suspend fun pruneSourceMemory(installed: List<InstalledRule>) {
+        val available = installed.filterNot { it.state.retired }.associateBy { it.rule.name }
+        sourceMemory.update { memories ->
+            memories.filterValues { m -> available[m.ruleName]?.rule?.let(m::matches) == true }
         }
     }
 

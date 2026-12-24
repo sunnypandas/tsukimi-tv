@@ -137,7 +137,8 @@ class RuleEngineTest {
 
     @Test
     fun normalizeUrl() {
-        assertEquals("https://a.com/play/1", RuleEngine.normalizeUrl("https://a.com/", "/play/1/"))
+        assertEquals("https://a.com/play/1/", RuleEngine.normalizeUrl("https://a.com/", "/play/1/"))
+        assertEquals("https://a.com/post/1/?p=2", RuleEngine.normalizeUrl("https://a.com/", "/post/1/?p=2"))
         assertEquals("https://a.com/play/1", RuleEngine.normalizeUrl("https://a.com", "http://a.com/play/1"))
         assertEquals("https://cdn.b.com/x", RuleEngine.normalizeUrl("https://a.com", "//cdn.b.com/x"))
         assertEquals("http://b.com/x", RuleEngine.normalizeUrl("https://a.com", "http://b.com/x"))

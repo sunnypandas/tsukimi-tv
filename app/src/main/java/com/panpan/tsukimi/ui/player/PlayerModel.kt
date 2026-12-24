@@ -1,5 +1,6 @@
 package com.panpan.tsukimi.ui.player
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -9,14 +10,19 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import com.panpan.tsukimi.AppGraph
+import com.panpan.tsukimi.core.Http
 import com.panpan.tsukimi.data.bangumi.BgmEpisode
 import com.panpan.tsukimi.data.bangumi.BgmSubject
 import com.panpan.tsukimi.data.bangumi.CollectionType
 import com.panpan.tsukimi.data.danmaku.DanmakuAnime
 import com.panpan.tsukimi.data.danmaku.danmuApiConfiguration
 import com.panpan.tsukimi.data.danmaku.DanmakuItem
+import com.panpan.tsukimi.data.resolve.CapturedPlaylist
 import com.panpan.tsukimi.data.store.AppSettings
 import com.panpan.tsukimi.data.store.DanmakuProvider
 import com.panpan.tsukimi.data.store.SeriesPrefs
@@ -40,6 +46,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 sealed interface PlayerPhase {
     data object LoadingInfo : PlayerPhase
@@ -50,7 +57,9 @@ sealed interface PlayerPhase {
 }
 
 class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: Int) : ScreenModel() {
-    private val dataSourceFactory = OkHttpDataSource.Factory(graph.http)
+    private val playbackHttp = Http.playbackClient(graph.siteHttp)
+    private val dataSourceFactory = OkHttpDataSource.Factory(playbackHttp)
+    private val startup = StartupBufferTimeout()
 
     val player: ExoPlayer = ExoPlayer.Builder(graph.app)
         .setLoadControl(
@@ -80,6 +89,12 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         .map { it[subjectId] ?: SeriesPrefs() }
         .stateIn(scope, SharingStarted.Eagerly, graph.local.seriesPrefs.value[subjectId] ?: SeriesPrefs())
 
+    private val initialIndex = startIndex
+    private var historyOnly: WatchRecord? = null
+    private fun sourceIndex(index: Int): Int {
+        val record = historyOnly ?: return index
+        return record.indexFor(episodes.value[index].number)
+    }
     private var session: SourceSession? = null
     /** 片源搜索状态（换源面板用）；会话建立前为 null。 */
     val finder = MutableStateFlow<StateFlow<FinderState>?>(null)
@@ -104,9 +119,23 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
             graph.debugProbe = {
                 val s = session
                 val ep = episodes.value.getOrNull(episodeIndex.value)
-                if (s != null && ep != null) com.panpan.tsukimi.server.DebugHooks.runSourceProbe(graph.http, s, ep.number, episodeIndex.value)
+                if (s != null && ep != null) com.panpan.tsukimi.server.DebugHooks.runSourceProbe(playbackHttp, s, ep.number, sourceIndex(episodeIndex.value))
             }
         }
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: IOException,
+                wasCanceled: Boolean,
+            ) {
+                val type = if (mediaLoadData.dataType == C.DATA_TYPE_MANIFEST) "播放列表" else "媒体"
+                Log.w(TAG, "[${playable.value?.candidate?.key}] $type 加载失败 host=${loadEventInfo.uri.host} " +
+                    "offset=${loadEventInfo.dataSpec.position} bytes=${loadEventInfo.bytesLoaded} " +
+                    "ms=${loadEventInfo.loadDurationMs} ${error.javaClass.simpleName}/${error.cause?.javaClass?.simpleName}")
+            }
+        })
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 when (state) {
@@ -131,7 +160,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
 
             override fun onPlayerError(error: PlaybackException) {
                 Log.w(TAG, "播放出错: ${error.errorCodeName}", error)
-                onPlaybackError(error)
+                onPlaybackError(error.errorCodeName)
             }
         })
         player.setPlaybackSpeed(speed.value)
@@ -173,23 +202,54 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         try {
             graph.local.awaitLoaded()
             graph.settings.awaitLoaded()
-            val s = graph.bangumi.subject(subjectId)
-            subject.value = s
-            session = graph.finder.session(SubjectRef(s.id, s.searchNames)).also { finder.value = it.state }
-            val eps = graph.bangumi.episodes(subjectId)
+            val record = graph.local.lastRecord(subjectId)
+            val info = playbackInfo(record, startIndex) {
+                val s = graph.bangumi.subject(subjectId)
+                graph.finder.session(SubjectRef(s.id, s.searchNames))
+                PlaybackInfo(s, graph.bangumi.episodes(subjectId))
+            }
+            historyOnly = info.historyOnly
+            if (historyOnly != null) {
+                Log.w(TAG, "番剧信息不可用，使用历史记录续播第 ${historyOnly?.episodeNumber} 集")
+                graph.toast("暂时无法获取分集列表，按历史记录续播本集")
+            }
+            subject.value = info.subject
+            val eps = info.episodes
             episodes.value = eps
             if (eps.isEmpty()) {
                 phase.value = PlayerPhase.Error("Bangumi 上还没有这部番的分集信息")
                 return
             }
-            val record = graph.local.lastRecord(subjectId)
             val idx = if (startIndex >= 0) startIndex else record?.episodeIndex ?: 0
             playEpisode(idx.coerceIn(0, eps.lastIndex))
+            if (info.historyOnly != null) scope.launch { recoverEpisodes() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             phase.value = PlayerPhase.Error("加载番剧信息失败：${e.message}")
         }
+    }
+
+    /** 直接重试分集接口，条目接口不可用时也有机会恢复。只更新列表，不重启播放。 */
+    private suspend fun recoverEpisodes() {
+        delay(1_000)
+        val remote = try {
+            graph.bangumi.episodes(subjectId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "分集信息仍不可用，保留片源选集：${e.message}")
+            return
+        }
+        if (replaceEpisodes(remote)) historyOnly = null
+    }
+
+    private fun replaceEpisodes(list: List<BgmEpisode>): Boolean {
+        val index = replacementIndex(episodes.value, episodeIndex.value, list) ?: return false
+        episodes.value = list
+        episodeIndex.value = index
+        Log.d(TAG, "选集已恢复，共 ${list.size} 集，当前第 ${list[index].number} 集")
+        return true
     }
 
     /** 播放某一集：自动选源（对冲解析），并从上次位置续播。 */
@@ -202,22 +262,24 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         val eps = episodes.value
         if (index !in eps.indices) return
         val ep = eps[index]
+        val seasonIndex = sourceIndex(index)
         playJob?.cancel()
         player.stop()
+        revertTo = null
         episodeIndex.value = index
         readyOnce = false
         markedWatched = false
         outroHandled = false
         prefetched = false
         retriedSameSource = false
-        if (!keepSource) excluded.clear()
+        if (!keepSource || resumePositionMs == null) excluded.clear()
         pendingSeekMs = if (resumePositionMs != null) {
             resumePositionMs.coerceAtLeast(0L)
         } else {
             val record = graph.local.lastRecord(subjectId)
             val introEnd = series.value.introEndMs
             when {
-                record != null && record.episodeIndex == index && record.durationMs > 0 && record.positionMs < record.durationMs * 0.95 -> record.positionMs
+                record != null && record.episodeIndex == seasonIndex && record.episodeNumber == ep.number && record.durationMs > 0 && record.positionMs < record.durationMs * 0.95 -> record.positionMs
                 // 这部番标记过片头：从头播时直接跳过
                 introEnd > 0 -> introEnd.also { graph.toast("已跳过片头") }
                 graph.settings.current.player.autoSkipIntro -> graph.settings.current.player.introSeconds * 1000L
@@ -225,14 +287,17 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
             }
         }
         if (reloadDanmaku) loadDanmaku(ep, index, force = false)
-        val s = session ?: return
+        val info = subject.value ?: return
+        val s = graph.finder.session(SubjectRef(info.id, info.searchNames))
+        session = s
+        finder.value = s.state
         playJob = scope.launch {
             val started = System.currentTimeMillis()
             val trying = mutableListOf<String>()
             val failed = mutableListOf<String>()
             phase.value = PlayerPhase.Resolving(emptyList(), emptyList(), started)
             try {
-                val ps = s.resolve(ep.number, index, totalEpisodes = eps.size, exclude = excluded) { e ->
+                val ps = s.resolve(ep.number, seasonIndex, totalEpisodes = eps.size, exclude = excluded) { e ->
                     when (e) {
                         is ResolveEvent.Trying -> trying += e.ruleName
                         is ResolveEvent.Failed -> failed += "${e.ruleName}：${e.reason}"
@@ -267,7 +332,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
                 graph.toast("正在切换到 ${candidate.key}…")
             }
             try {
-                val ps = s.resolveWith(candidate, ep.number, episodeIndex.value, roadIndex)
+                val ps = s.resolveWith(candidate, ep.number, sourceIndex(episodeIndex.value), roadIndex)
                 val resumeAt = if (previous != null) player.currentPosition else pendingSeekMs
                 revertTo = previous?.let { it to player.currentPosition }
                 readyOnce = false
@@ -287,27 +352,43 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
     }
 
     private fun start(ps: PlayableSource) {
+        val record = historyOnly
+        val road = ps.roads.getOrNull(ps.roadIndex)
+        if (record != null && road != null && road.episodes.size > episodes.value.size) {
+            val current = episodes.value[episodeIndex.value]
+            val list = sourceEpisodes(record, current, road, ps.episodeIndexInRoad)
+            if (list.size > episodes.value.size) replaceEpisodes(list)
+        }
         playable.value = ps
+        startup.reset()
+        Log.d(TAG, "[${ps.candidate.key}] 起播 seekMs=$pendingSeekMs hls=${ps.stream.isHls}")
         dataSourceFactory.setDefaultRequestProperties(ps.stream.headers)
         val item = MediaItem.Builder()
             .setUri(ps.stream.url)
             .apply { if (ps.stream.isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
             .build()
-        player.setMediaItem(item, pendingSeekMs)
+        val playlist = ps.stream.playlist
+        if (playlist == null) {
+            player.setMediaItem(item, pendingSeekMs)
+        } else {
+            val http = CapturedPlaylist.client(playbackHttp, ps.stream.url, playlist)
+            val factory = OkHttpDataSource.Factory(http).setDefaultRequestProperties(ps.stream.headers)
+            player.setMediaSource(DefaultMediaSourceFactory(factory).createMediaSource(item), pendingSeekMs)
+        }
         player.prepare()
         player.playWhenReady = true
         phase.value = PlayerPhase.Buffering
     }
 
-    private fun onPlaybackError(error: PlaybackException) {
+    private fun onPlaybackError(reason: String) {
         val ps = playable.value ?: return
         val pos = player.currentPosition
         // 手动换的源起播失败：切回原来能播的源
         val back = revertTo
         if (back != null && !readyOnce) {
             revertTo = null
-            scope.launch {
-                session?.markBroken(ps, error.errorCodeName)
+            playJob = scope.launch {
+                session?.markBroken(ps, reason)
                 graph.toast("${ps.candidate.key} 播放失败，已切回 ${back.first.candidate.key}")
                 pendingSeekMs = back.second
                 start(back.first)
@@ -323,8 +404,8 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         // 起播或重连失败：标记坏源，自动换下一个（保持当前进度与已加载的弹幕）
         val resumeMs = if (readyOnce) pos else pendingSeekMs
         excluded += ps.candidate.key
-        scope.launch {
-            session?.markBroken(ps, error.errorCodeName)
+        playJob = scope.launch {
+            session?.markBroken(ps, reason)
             graph.toast("${ps.candidate.key} 播放失败，正在换源…")
             playEpisode(episodeIndex.value, keepSource = true, resumePositionMs = resumeMs, reloadDanmaku = false)
         }
@@ -429,6 +510,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
             return
         }
         danmakuStatus.value = "弹幕加载中…"
+        val seasonIndex = sourceIndex(index)
         danmakuJob = scope.launch {
             try {
                 val name = subject.value?.displayName.orEmpty()
@@ -436,7 +518,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
                     subjectId,
                     name,
                     ep.number,
-                    index,
+                    seasonIndex,
                     settings.danmaku.chConvert,
                     forceRefresh = force,
                 )
@@ -481,7 +563,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         val connection = danmakuConnection(graph.settings.current)
         if (danmakuSearchConnection != connection || danmakuResults.value?.contains(anime) != true) return
         val repository = graph.danmaku
-        val index = episodeIndex.value
+        val index = sourceIndex(episodeIndex.value)
         scope.launch {
             repository.bind(subjectId, anime, index, pickedIndex)
             if (connection == danmakuConnection(graph.settings.current)) {
@@ -508,6 +590,18 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         scope.launch {
             var lastSave = 0L
             while (isActive) {
+                // Media3 会在同一个源上多次重试。首次就绪前，持续没有缓冲进展才换源。
+                if (!readyOnce && phase.value == PlayerPhase.Buffering && player.playWhenReady &&
+                    player.playbackState == Player.STATE_BUFFERING
+                ) {
+                    if (startup.stalled(SystemClock.elapsedRealtime(), player.totalBufferedDuration)) {
+                        Log.w(TAG, "[${playable.value?.candidate?.key}] 起播缓冲超时 seekMs=$pendingSeekMs")
+                        player.stop()
+                        onPlaybackError("起播缓冲超时")
+                    }
+                } else {
+                    startup.reset()
+                }
                 position.value = player.currentPosition
                 buffered.value = player.bufferedPosition
                 duration.value = player.duration.takeIf { it != C.TIME_UNSET } ?: 0L
@@ -527,7 +621,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
                     if (!prefetched && ratio > 0.7f) {
                         prefetched = true
                         val n = episodeIndex.value + 1
-                        episodes.value.getOrNull(n)?.let { session?.prefetch(it.number, n) }
+                        episodes.value.getOrNull(n)?.let { session?.prefetch(it.number, sourceIndex(n)) }
                     }
                     if (!markedWatched && ratio > 0.85f) {
                         markedWatched = true
@@ -565,12 +659,12 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         val record = WatchRecord(
             subjectId = subjectId,
             subjectName = s.displayName,
-            cover = s.images?.poster,
-            episodeIndex = episodeIndex.value,
+            cover = s.images?.poster ?: graph.local.lastRecord(subjectId)?.cover,
+            episodeIndex = sourceIndex(episodeIndex.value),
             episodeNumber = ep.number,
             episodeTitle = ep.title,
             positionMs = player.currentPosition,
-            durationMs = duration.value,
+            durationMs = player.duration.takeIf { it > 0 } ?: historyOnly?.durationMs ?: duration.value,
         )
         target.launch { graph.local.saveProgress(record) }
     }
@@ -579,6 +673,7 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
         val st = graph.settings.current
         if (!st.bangumiLoggedIn || !st.syncProgressToBangumi) return
         val ep = episodes.value.getOrNull(episodeIndex.value) ?: return
+        if (ep.id <= 0) return
         scope.launch {
             val ok = runCatching { graph.bangumi.markEpisodeWatched(ep.id) }.isSuccess ||
                 runCatching {
@@ -601,7 +696,16 @@ class PlayerModel(private val graph: AppGraph, val subjectId: Int, startIndex: I
     }
 
     /** 出错页的“重试”：清空已排除的源，重新自动选源。 */
-    fun retry() = playEpisode(episodeIndex.value, keepSource = false)
+    fun retry() {
+        if (episodes.value.isEmpty()) {
+            phase.value = PlayerPhase.LoadingInfo
+            playJob?.cancel()
+            playJob = scope.launch { loadInfo(initialIndex) }
+        } else {
+            graph.finder.invalidate(subjectId)
+            playEpisode(episodeIndex.value, keepSource = false)
+        }
+    }
 
     override fun onCleared() {
         if (com.panpan.tsukimi.BuildConfig.DEBUG) graph.debugProbe = null

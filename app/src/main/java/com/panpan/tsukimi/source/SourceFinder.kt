@@ -127,6 +127,14 @@ class SourceSession internal constructor(
         private set
 
     private val started = AtomicBoolean(false)
+    @Volatile private var selectedRules: List<KazumiRule>? = null
+
+    // 目录变化后在下一次选集时重建，不取消正在播放或正在等待首次同步的会话。
+    fun isStale(): Boolean {
+        val previous = selectedRules ?: return false
+        return previous != rules.activeRules() ||
+            state.value.ranked.any { it.remembered && health(it.key).probeFailedRecently }
+    }
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -135,13 +143,19 @@ class SourceSession internal constructor(
             local.awaitLoaded()
             var active = rules.activeRules()
             // 首次启动时规则可能还在同步：等同步结束再搜索
-            if ((active.isEmpty() || !rules.hasNonBundledRules) && rules.syncing.value) {
+            if ((active.isEmpty() || !rules.hasNonBundledRules || rules.needsCatalogRefresh) && rules.syncing.value) {
                 rules.syncing.first { !it }
                 active = rules.activeRules()
             }
+            selectedRules = active
             _state.value = FinderState(totalRules = active.size)
             val memory = local.sourceMemory.value[subject.id]
-            val memRule = memory?.let { m -> active.firstOrNull { it.name == m.ruleName } }
+            val memRule = memory?.let { m ->
+                active.firstOrNull { m.matches(it) && !health(it.name).probeFailedRecently }
+            }
+            if (memory != null && memRule == null) {
+                local.sourceMemory.update { if (it[subject.id] == memory) it - subject.id else it }
+            }
             if (memory != null && memRule != null) {
                 val c = SourceCandidate(memRule, memory.title, memory.detailUrl, 1.0, remembered = true, roadHint = memory.roadIndex)
                 put(RuleProgress(memRule.name, RuleStatus.Found, c, "上次使用"))
@@ -211,8 +225,8 @@ class SourceSession internal constructor(
     private fun health(name: String): RuleHealth = local.ruleHealth.value[name] ?: RuleHealth()
 
     private fun score(c: SourceCandidate): Double {
-        if (c.remembered) return 10.0
         val h = health(c.key)
+        if (c.remembered && !h.probeFailedRecently) return 10.0
         val base = c.match * 0.55 + h.successRate * 0.30 + h.speedScore * 0.15
         return if (h.probeFailedRecently) base - 0.25 else base
     }
@@ -326,20 +340,22 @@ class SourceSession internal constructor(
     ): PlayableSource = coroutineScope {
         start()
         awaitCandidates()
-        val tried = exclude.toMutableSet()
+        val tried = mutableSetOf<Pair<String, String>>()
         val failures = mutableListOf<String>()
         val winner = CompletableDeferred<PlayableSource>()
         val running = mutableListOf<Job>()
         var lastLaunch = 0L
 
-        fun next(): SourceCandidate? = _state.value.ranked.firstOrNull { it.key !in tried }
+        fun next(): SourceCandidate? = _state.value.ranked.firstOrNull {
+            it.key !in exclude && (it.key to it.detailUrl) !in tried
+        }
 
         while (!winner.isCompleted) {
             val active = running.count { it.isActive }
             val candidate = if (active < MAX_ATTEMPTS_PARALLEL) next() else null
             val hedgeDue = System.currentTimeMillis() - lastLaunch >= HEDGE_DELAY_MS
             if (candidate != null && (active == 0 || hedgeDue)) {
-                tried += candidate.key
+                tried += candidate.key to candidate.detailUrl
                 lastLaunch = System.currentTimeMillis()
                 running += launch {
                     try {
@@ -408,7 +424,10 @@ class SourceSession internal constructor(
                 val ep = roads[roadIdx].episodes[epIdx]
                 val cached = streamCache[ep.url]?.takeIf { System.currentTimeMillis() - it.resolvedAt < STREAM_TTL_MS }
                 val stream = try {
-                    cached ?: sniffer.resolve(ep.url, c.rule).also { streamCache[ep.url] = it }
+                    if (cached?.playlist != null) streamCache.remove(ep.url, cached)
+                    cached ?: sniffer.resolve(ep.url, c.rule).also {
+                        if (it.playlist == null) streamCache[ep.url] = it
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -444,7 +463,11 @@ class SourceSession internal constructor(
     /** 播放器确认能播后调用：记住片源，下次直接用。 */
     suspend fun markPlaying(ps: PlayableSource) {
         local.sourceMemory.update {
-            it + (subject.id to SourceMemory(ps.candidate.key, ps.candidate.title, ps.candidate.detailUrl, ps.roadIndex))
+            val c = ps.candidate
+            if (c.rule !in rules.activeRules()) it else it + (subject.id to SourceMemory(
+                c.key, c.title, c.detailUrl, ps.roadIndex,
+                ruleVersion = c.rule.version, ruleBaseUrl = c.rule.baseUrl,
+            ))
         }
     }
 
@@ -539,8 +562,10 @@ class SourceFinder(
     }
 
     @Synchronized
-    fun session(subject: SubjectRef): SourceSession =
-        sessions.getOrPut(subject.id) { SourceSession(subject, rules, engine, sniffer, local, captcha) }.also { it.start() }
+    fun session(subject: SubjectRef): SourceSession {
+        if (sessions[subject.id]?.isStale() == true) sessions.remove(subject.id)?.close()
+        return sessions.getOrPut(subject.id) { SourceSession(subject, rules, engine, sniffer, local, captcha) }.also { it.start() }
+    }
 
     /** 规则变化后丢弃会话，下次重新搜索。 */
     @Synchronized

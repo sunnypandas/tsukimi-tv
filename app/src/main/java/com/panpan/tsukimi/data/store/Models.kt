@@ -1,6 +1,7 @@
 package com.panpan.tsukimi.data.store
 
 import com.panpan.tsukimi.data.bangumi.SavedFilter
+import com.panpan.tsukimi.data.rule.KazumiRule
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
@@ -110,7 +111,13 @@ data class SourceMemory(
     val detailUrl: String,
     val roadIndex: Int = 0,
     val updatedAt: Long = System.currentTimeMillis(),
-)
+    // 老记录没有规则版本和地址，需要重新搜索一次；观看历史独立保存。
+    val ruleVersion: String? = null,
+    val ruleBaseUrl: String? = null,
+) {
+    fun matches(rule: KazumiRule): Boolean =
+        ruleName == rule.name && ruleVersion == rule.version && ruleBaseUrl == rule.baseUrl
+}
 
 /** 规则健康度统计，参与片源排序。 */
 @Serializable
@@ -146,7 +153,13 @@ data class RuleState(
     val enabled: Boolean = true,
     val version: String = "",
     val custom: Boolean = false,
-)
+    val fromCustomRepo: Boolean = false,
+    val catalogUpdatedAt: Long? = null,
+    // 下架不覆盖用户开关，重新上架时仍尊重原先的选择。
+    val retired: Boolean = false,
+) {
+    val active: Boolean get() = enabled && !retired
+}
 
 /** 按番记住的设置：片头结束位置、片尾长度（自动跳过）。 */
 @Serializable

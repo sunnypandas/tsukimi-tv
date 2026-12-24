@@ -27,8 +27,8 @@ android {
         applicationId = "com.panpan.tsukimi"
         minSdk = 24
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.3.2"
+        versionCode = 8
+        versionName = "0.3.4"
 
         buildConfigField("String", "DANDAN_APP_ID", quoted("dandanplay.appId"))
         buildConfigField("String", "DANDAN_APP_SECRET", quoted("dandanplay.appSecret"))

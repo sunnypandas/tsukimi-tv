@@ -324,7 +324,7 @@ class RuleEngine(private val http: OkHttpClient) {
     }
 
     companion object {
-        /** 与 Kazumi normalizeEpisodeUrl 对齐：补全相对路径、同站统一协议、去掉多余尾斜杠。 */
+        /** 与 Kazumi normalizeEpisodeUrl 对齐：补全相对路径、同站统一协议，保留站点路由需要的尾斜杠。 */
         fun normalizeUrl(baseUrl: String, raw: String): String {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) return ""
@@ -341,8 +341,6 @@ class RuleEngine(private val http: OkHttpClient) {
             if (base != null && samePort && resolved.host == base.host && resolved.scheme != base.scheme) {
                 b = b.scheme(base.scheme).port(base.port)
             }
-            val path = resolved.encodedPath
-            if (path.length > 1 && path.endsWith("/")) b.encodedPath(path.trimEnd('/').ifEmpty { "/" })
             if (resolved.encodedQuery == "") b.query(null)
             return b.build().toString()
         }

@@ -30,6 +30,12 @@ object Http {
         .retryOnConnectionFailure(true)
         .cache(Cache(File(cacheDir, "http"), 50L * 1024 * 1024))
         .build()
+
+    /** 视频长连接可能持续整集。保留连接和单次读取超时，不给整个响应体设截止时间。 */
+    fun playbackClient(siteHttp: OkHttpClient): OkHttpClient = siteHttp.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .cache(null)
+        .build()
 }
 
 val AppJson: Json = Json {
@@ -57,11 +63,22 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
 }
 
 /** 执行请求并返回响应体文本；非 2xx 抛出 [HttpException]。 */
-suspend fun OkHttpClient.fetchText(request: Request): String {
-    val response = newCall(request).await()
-    response.use {
-        val body = it.body.string()
-        if (!it.isSuccessful) throw HttpException(it.code, "HTTP ${it.code}: ${request.url}")
-        return body
-    }
+suspend fun OkHttpClient.fetchText(request: Request): String = suspendCancellableCoroutine { cont ->
+    val call = newCall(request)
+    // 收到响应头后仍可能卡在读正文。让整个读取留在 OkHttp 线程，超时可随时取消。
+    cont.invokeOnCancellation { call.cancel() }
+    call.enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            cont.resumeWithException(e)
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            cont.resumeWith(runCatching {
+                response.use {
+                    if (!it.isSuccessful) throw HttpException(it.code, "HTTP ${it.code}: ${request.url}")
+                    it.body.string()
+                }
+            })
+        }
+    })
 }

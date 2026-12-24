@@ -2,6 +2,7 @@ package com.panpan.tsukimi.server
 
 import android.util.Log
 import com.panpan.tsukimi.source.SourceSession
+import com.panpan.tsukimi.data.resolve.CapturedPlaylist
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -23,7 +24,8 @@ object SourceProbe {
             val t0 = System.currentTimeMillis()
             val line = try {
                 val ps = withTimeout(30_000) { session.debugAttempt(c, episodeNumber, episodeIndex) }
-                val probe = withContext(Dispatchers.IO) { probe(http, ps.stream.url, ps.stream.headers) }
+                val client = ps.stream.playlist?.let { CapturedPlaylist.client(http, ps.stream.url, it) } ?: http
+                val probe = withContext(Dispatchers.IO) { probe(client, ps.stream.url, ps.stream.headers) }
                 "${c.key}: 解析 ${System.currentTimeMillis() - t0}ms hls=${ps.stream.isHls} → $probe | ${ps.stream.url.take(160)}"
             } catch (e: Exception) {
                 "${c.key}: 失败 ${System.currentTimeMillis() - t0}ms ${e.javaClass.simpleName}: ${e.message?.take(120)}"

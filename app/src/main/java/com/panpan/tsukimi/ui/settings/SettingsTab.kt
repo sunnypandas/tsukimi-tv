@@ -131,7 +131,7 @@ fun SettingsTab() {
             item { Header("片源") }
             item {
                 ActionRow(
-                    "片源规则", "${rules.count { it.state.enabled }}/${rules.size} 启用",
+                    "片源规则", "${rules.count { it.state.active }}/${rules.size} 启用",
                     onClick = { nav.push(Route.Rules) },
                     hint = "Kazumi 规则，可启用/停用并查看健康度",
                 )

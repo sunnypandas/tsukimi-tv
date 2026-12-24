@@ -59,6 +59,8 @@ data class ResolvedStream(
     val isHls: Boolean,
     val resolvedAt: Long = System.currentTimeMillis(),
     val elapsedMs: Long = 0,
+    /** 非 GET 接口返回的播放列表只在本次播放使用，不能重新 GET 该地址。 */
+    val playlist: String? = null,
 )
 
 class SniffException(message: String) : Exception(message)
@@ -339,7 +341,8 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
 
             fun report(rawUrl: String, referer: String?, source: String) {
                 if (result.isCompleted) return
-                val media = MediaUrls.directOrEmbedded(rawUrl) ?: if (source.startsWith("js")) rawUrl else return
+                // DOM 已经给出了最终视频地址；站内代理的 url 参数可能不能直接访问。
+                val media = if (source.startsWith("js")) rawUrl else MediaUrls.directOrEmbedded(rawUrl) ?: return
                 if (!media.startsWith("http") || MediaUrls.isAd(media)) return
                 if (!seen.add(media)) return
                 Log.d(TAG, "[${rule.name}] 命中($source): $media")
@@ -367,6 +370,13 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                 }
             }
 
+            fun onPlaylist(url: String, body: String, referer: String?) {
+                if (result.isCompleted || !CapturedPlaylist.valid(url, body) || MediaUrls.isAd(url)) return
+                val stream = ResolvedStream(url, headersFor(rule, referer ?: pageUrl), isHls = true,
+                    elapsedMs = System.currentTimeMillis() - started, playlist = body)
+                if (result.complete(stream)) Log.d(TAG, "[${rule.name}] 使用页面返回的 HLS 播放列表")
+            }
+
             fun onLogin(kind: String?, frameUrl: String?) {
                 if (result.isCompleted || loginHint != null) return
                 Log.d(TAG, "登录提示(${kind}) 来自 ${frameUrl?.take(120)}")
@@ -383,6 +393,11 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
             fun onMedia(url: String?, kind: String?, frameUrl: String?) {
                 val u = url ?: return
                 session?.report(u, frameUrl, "js-${kind ?: "?"}")
+            }
+
+            @JavascriptInterface
+            fun onPlaylist(url: String?, body: String?, frameUrl: String?) {
+                if (url != null && body != null) session?.onPlaylist(url, body, frameUrl)
             }
 
             @JavascriptInterface
@@ -403,7 +418,7 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
                     val url = request.url.toString()
                     if (MediaUrls.isBlockedResource(url)) return EMPTY()
                     if (com.panpan.tsukimi.BuildConfig.DEBUG) Log.v("SnifferNet", "[${rule.name}] ${request.method} ${url.take(200)}")
-                    if (MediaUrls.directOrEmbedded(url) != null) {
+                    if (request.method == "GET" && MediaUrls.directOrEmbedded(url) != null) {
                         s.report(url, request.requestHeaders["Referer"] ?: request.requestHeaders["referer"], "net")
                         // 已拿到地址：不让页面继续下载视频数据
                         if (MediaUrls.isDirect(url) && s.result.isCompleted) return EMPTY()
@@ -457,34 +472,60 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
               var B = window.TsukimiBridge; if (!B) return;
               function abs(u){ try { return new URL(u, location.href).href } catch(e){ return String(u) } }
               function report(u, kind){ try { if (!u) return; u = String(u); if (u.indexOf('blob:')===0 || u.indexOf('data:')===0) return; B.onMedia(abs(u), kind, location.href) } catch(e){} }
-              function isM3u8Text(t){ return t && t.length > 6 && t.replace(/^\s+/,'').indexOf('#EXTM3U') === 0 }
+              var maxPlaylist = ${CapturedPlaylist.MAX_CHARS};
+              function playlist(url, method, text, kind) {
+                if (!text || text.length > maxPlaylist || text.trimStart().indexOf('#EXTM3U') !== 0) return;
+                if (method === 'GET') report(url, kind);
+                else try { B.onPlaylist(abs(url), text, location.href); } catch(e){}
+              }
               try {
                 var _open = XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open = function(m, u){
                   this.__tsu = u;
-                  this.addEventListener('load', function(){
+                  this.__tsm = String(m || 'GET').toUpperCase();
+                  if (!this.__tsObserved) this.addEventListener('load', function(){
                     try {
+                      var url = this.responseURL || this.__tsu, method = this.__tsm;
                       if (this.responseType === '' || this.responseType === 'text') {
-                        if (isM3u8Text(this.responseText)) report(this.responseURL || this.__tsu, 'xhr-m3u8');
+                        playlist(url, method, this.responseText, 'xhr-m3u8');
+                      } else if (method !== 'GET' && this.responseType === 'arraybuffer' && this.response.byteLength <= maxPlaylist) {
+                        playlist(url, method, new TextDecoder().decode(this.response), 'xhr-m3u8');
+                      } else if (method !== 'GET' && this.responseType === 'blob' && this.response.size <= maxPlaylist) {
+                        this.response.text().then(function(t){ playlist(url, method, t, 'xhr-m3u8'); }).catch(function(){});
                       }
                     } catch(e){}
                   });
+                  this.__tsObserved = true;
                   return _open.apply(this, arguments);
                 };
               } catch(e){}
               try {
                 if (window.fetch) {
                   var _fetch = window.fetch;
-                  window.fetch = function(){
+                  window.fetch = function(input, init){
+                    var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
                     var p = _fetch.apply(this, arguments);
                     p.then(function(r){
                       try {
+                        if (!r.ok) return;
                         var ct = (r.headers.get('content-type') || '').toLowerCase();
-                        if (ct.indexOf('mpegurl') >= 0 || /\.m3u8(\?|#|$)/i.test(r.url)) { report(r.url, 'fetch-m3u8'); return; }
-                        var len = parseInt(r.headers.get('content-length') || '0', 10);
-                        if ((ct.indexOf('text') >= 0 || ct.indexOf('octet') >= 0) && (!len || len < 1048576)) {
-                          r.clone().text().then(function(t){ if (isM3u8Text(t)) report(r.url, 'fetch-m3u8'); }).catch(function(){});
+                        var hls = ct.indexOf('mpegurl') >= 0 || /\.m3u8(\?|#|$)/i.test(r.url);
+                        if (method === 'GET' && hls) { report(r.url, 'fetch-m3u8'); return; }
+                        if (Number(r.headers.get('content-length')) > maxPlaylist) return;
+                        if (method === 'GET' && ct.indexOf('text') < 0 && ct.indexOf('octet') < 0) return;
+                        // 限制读取量，不把整段视频复制到 WebView 内存。
+                        var reader = r.clone().body.getReader(), decoder = new TextDecoder(), text = '';
+                        function read(){
+                          reader.read().then(function(chunk){
+                            if (chunk.done) { playlist(r.url, method, text + decoder.decode(), 'fetch-m3u8'); return; }
+                            text += decoder.decode(chunk.value, {stream:true});
+                            if (text.length > maxPlaylist || (text.trimStart().length >= 7 && text.trimStart().indexOf('#EXTM3U') !== 0)) {
+                              reader.cancel().catch(function(){}); return;
+                            }
+                            read();
+                          }).catch(function(){});
                         }
+                        read();
                       } catch(e){}
                     }).catch(function(){});
                     return p;
@@ -493,9 +534,9 @@ class VideoSniffer(private val context: Context, private val http: OkHttpClient)
               } catch(e){}
               function scanVideo(v){
                 var s = v.getAttribute('src') || v.currentSrc || '';
-                if (s && s.indexOf('blob:') !== 0) { report(s, 'video'); return; }
+                if (s && s.indexOf('blob:') !== 0) { report(v.src || s, 'video'); return; }
                 var ss = v.getElementsByTagName('source');
-                for (var i = 0; i < ss.length; i++) { var x = ss[i].getAttribute('src'); if (x && x.indexOf('blob:') !== 0) { report(x, 'source'); return; } }
+                for (var i = 0; i < ss.length; i++) { var x = ss[i].getAttribute('src'); if (x && x.indexOf('blob:') !== 0) { report(ss[i].src || x, 'source'); return; } }
               }
               function scanAll(){ var vs = document.getElementsByTagName('video'); for (var i = 0; i < vs.length; i++) scanVideo(vs[i]); }
               function start(){
@@ -590,6 +631,8 @@ object MediaUrls {
     /** 直链，或者查询参数里夹带的直链（旧版播放器 iframe 常见写法）。 */
     fun directOrEmbedded(url: String): String? {
         if (isDirect(url)) return url
+        if (url.substringBefore('?').trimEnd('/').endsWith("/__video_proxy__") &&
+            (url.startsWith("https://") || url.startsWith("http://")) && !isAd(url)) return url
         val query = runCatching { URI(url).rawQuery }.getOrNull() ?: return null
         for (pair in query.split('&')) {
             val v = pair.substringAfter('=', "")
